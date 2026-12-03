@@ -27,6 +27,7 @@ import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
 import { startReservationExpiryWorker } from "./Utils/reservationExpiry.js";
 import { ensureSeededColors } from "./Utils/seedColors.js";
+import { ensureMigratedCarousels } from "./Utils/migrateCarousel.js";
 
 dotenv.config();
 
@@ -244,6 +245,14 @@ if (isMainModule && process.env.NODE_ENV !== "test") {
         logger.info("Main color palette verified");
       } catch (seedErr) {
         logger.error("Failed to seed main colors", { error: seedErr?.message });
+      }
+      try {
+        const migrated = await ensureMigratedCarousels();
+        if (migrated > 0) {
+          logger.info("Migrated legacy carousel documents", { count: migrated });
+        }
+      } catch (migErr) {
+        logger.error("Failed to migrate legacy carousels", { error: migErr?.message });
       }
       startReservationExpiryWorker();
     })

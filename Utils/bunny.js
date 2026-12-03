@@ -42,6 +42,29 @@ export async function uploadToBunny(buffer, relativePath, mimeType = "applicatio
 }
 
 /**
+ * Extract the normalized relative storage path (key) from a Bunny CDN URL or path.
+ * @param {string} pathOrUrl
+ * @returns {string}
+ */
+export function extractBunnyStoragePath(pathOrUrl) {
+  if (!pathOrUrl || typeof pathOrUrl !== "string") return "";
+
+  let relativePath = pathOrUrl.trim();
+  if (!relativePath) return "";
+
+  if (relativePath.startsWith("http://") || relativePath.startsWith("https://")) {
+    try {
+      const parsed = new URL(relativePath);
+      relativePath = parsed.pathname;
+    } catch {
+      // ignore parsing error, use raw string
+    }
+  }
+
+  return relativePath.replace(/^\/+/, "");
+}
+
+/**
  * Delete a file from Bunny Storage by relative path or full URL
  * @param {string} pathOrUrl - e.g. "products/xyz.jpg" or "https://aadviecomassets.b-cdn.net/products/xyz.jpg"
  * @returns {Promise<boolean>}
@@ -49,19 +72,8 @@ export async function uploadToBunny(buffer, relativePath, mimeType = "applicatio
 export async function deleteFromBunny(pathOrUrl) {
   if (!pathOrUrl || !storageEndpoint || !storageAccessKey) return false;
 
-  let relativePath = pathOrUrl;
-
-  // If full URL, extract path
-  if (pathOrUrl.startsWith("http://") || pathOrUrl.startsWith("https://")) {
-    try {
-      const parsed = new URL(pathOrUrl);
-      relativePath = parsed.pathname;
-    } catch {
-      // ignore parsing error, use pathOrUrl
-    }
-  }
-
-  const cleanPath = relativePath.replace(/^\/+/, "");
+  const cleanPath = extractBunnyStoragePath(pathOrUrl);
+  if (!cleanPath) return false;
   const deleteUrl = `${storageEndpoint}/${cleanPath}`;
 
   try {
