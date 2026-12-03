@@ -1,32 +1,45 @@
 import Admin from "../Models/Admin.js";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
-// Password & email regex
+import crypto from "crypto";
+import {
+  isValidObjectId,
+  asNonEmptyString,
+  escapeRegex,
+  parsePagination,
+  handleControllerError,
+} from "../Utils/validation.js";
+
 const passwordRegex = /^(?=.*[A-Z])(?=.*[a-z])(?=.*\d).{8,}$/;
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-// JWT Token generator
 const generateToken = (id, role) => {
   return jwt.sign({ id, role }, process.env.JWT_SECRET, { expiresIn: "2d" });
 };
 
+function timingSafeCompareStrings(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 // ---------------- Admin Login ----------------
 export const loginAdmin = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
 
-    if (!email || !password) {
+    if (!emailRaw || !password) {
       return res.status(400).json({ message: "Email and password are required" });
     }
 
-    // Basic email validation
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const email = emailRaw.toLowerCase();
     if (!emailRegex.test(email)) {
       return res.status(400).json({ message: "Invalid email format" });
     }
 
-    // Password validation
-    const passwordRegex = /^(?=.*[A-Z])(?=.*[a-z])(?=.*\d).{8,}$/;
     if (!passwordRegex.test(password)) {
       return res.status(400).json({
         message:
@@ -34,19 +47,18 @@ export const loginAdmin = async (req, res) => {
       });
     }
 
-    // Find admin by email
-    const admin = await Admin.findOne({ email }).select("+password");
+    const admin = await Admin.findOne({ email, isActive: { $ne: false } }).select("+password");
     if (!admin) return res.status(400).json({ message: "Invalid email or password" });
 
-    // Compare password
     const isMatch = await bcrypt.compare(password, admin.password);
     if (!isMatch) return res.status(400).json({ message: "Invalid email or password" });
-    
-    if (admin.status === "Inactive") {
-       return res.status(403).json({ message: "Your account is inactive. Please contact Super Admin." });
+
+    if (admin.status === "Inactive" || admin.isActive === false) {
+      return res
+        .status(403)
+        .json({ message: "Your account is inactive. Please contact Super Admin." });
     }
 
-    // Generate token
     const token = generateToken(admin._id, admin.role);
 
     res.json({
@@ -58,185 +70,311 @@ export const loginAdmin = async (req, res) => {
       status: admin.status,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Admin Login Error");
   }
 };
 
-// ---------------- Create Super Admin (one-time) ----------------
+// ---------------- Get Authenticated Admin Profile (/api/admins/me) ----------------
+export const getAdminMe = async (req, res) => {
+  try {
+    const admin = await Admin.findOne({
+      _id: req.user.id,
+      isActive: { $ne: false },
+    }).select("-password");
+
+    if (!admin) {
+      return res.status(404).json({ success: false, message: "Admin not found" });
+    }
+
+    res.json({
+      success: true,
+      admin: {
+        id: admin._id,
+        _id: admin._id,
+        name: admin.name,
+        email: admin.email,
+        role: admin.role,
+        status: admin.status,
+        createdAt: admin.createdAt,
+      },
+    });
+  } catch (err) {
+    return handleControllerError(res, err, "Get Admin Profile Error");
+  }
+};
+
+// ---------------- Create Super Admin (Strictly One-Time Bootstrap) ----------------
 export const createSuperAdmin = async (req, res) => {
   try {
-    
-    const { name, email, password } = req.body;
-    if (!name || !email || !password)
+    // Require configured bootstrap secret if present in environment
+    const configuredSecret = process.env.SUPER_ADMIN_BOOTSTRAP_SECRET;
+    if (configuredSecret) {
+      const providedSecret =
+        asNonEmptyString(req.headers["x-bootstrap-secret"]) ||
+        asNonEmptyString(req.body?.bootstrapSecret) ||
+        "";
+      if (!timingSafeCompareStrings(providedSecret, configuredSecret)) {
+        return res
+          .status(403)
+          .json({ message: "Invalid or missing bootstrap authorization secret." });
+      }
+    }
+
+    // Enforce strictly one-time bootstrap: block if ANY active super admin already exists
+    const existingSuperAdmin = await Admin.findOne({
+      role: "super admin",
+      isActive: { $ne: false },
+    });
+    if (existingSuperAdmin) {
+      return res
+        .status(403)
+        .json({ message: "Super Admin already exists. Public registration is disabled." });
+    }
+
+    const name = asNonEmptyString(req.body?.name);
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+    if (!name || !emailRaw || !password) {
       return res.status(400).json({ message: "Name, email, and password are required" });
-    const existing = await Admin.findOne({email});
-    if (existing) return res.status(400).json({ message: "Super Admin already exists" });
+    }
 
-    if (!emailRegex.test(email))
+    const email = emailRaw.toLowerCase();
+    if (!emailRegex.test(email)) {
       return res.status(400).json({ message: "Invalid email format" });
+    }
 
-    if (!passwordRegex.test(password))
+    if (!passwordRegex.test(password)) {
       return res.status(400).json({
         message:
           "Password must be at least 8 characters long, contain uppercase, lowercase, and a number",
       });
+    }
+
+    const existingEmail = await Admin.findOne({ email });
+    if (existingEmail) {
+      return res.status(400).json({ message: "Email already registered" });
+    }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    const superAdmin = await Admin.create({
-      name: name.trim(),
-      email: email.trim().toLowerCase(),
-      password: hashedPassword,
-      role: "super admin",
-    });
+    let superAdmin;
+    try {
+      superAdmin = await Admin.create({
+        name,
+        email,
+        password: hashedPassword,
+        role: "super admin",
+        isActive: true,
+      });
+    } catch (createErr) {
+      if (createErr?.code === 11000 && createErr?.keyPattern?.role) {
+        return res
+          .status(403)
+          .json({ message: "Super Admin already exists. Public registration is disabled." });
+      }
+      throw createErr;
+    }
 
     res.status(201).json({
       message: "Super Admin created successfully",
-      admin: { id: superAdmin._id, name: superAdmin.name, email: superAdmin.email, role: superAdmin.role },
+      admin: {
+        id: superAdmin._id,
+        name: superAdmin.name,
+        email: superAdmin.email,
+        role: superAdmin.role,
+      },
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Create Super Admin Error");
   }
 };
 
 // ---------------- Create Admin (Super Admin only) ----------------
 export const createAdmin = async (req, res) => {
   try {
-    const { name, email, password, role } = req.body;
+    const name = asNonEmptyString(req.body?.name);
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const roleRaw = typeof req.body?.role === "string" ? req.body.role.trim().toLowerCase() : "admin";
 
-    if (!name || !email || !password)
+    if (!name || !emailRaw || !password) {
       return res.status(400).json({ message: "Name, email, and password are required" });
+    }
 
-    if (!emailRegex.test(email))
+    const email = emailRaw.toLowerCase();
+    if (!emailRegex.test(email)) {
       return res.status(400).json({ message: "Invalid email format" });
+    }
 
-    if (!passwordRegex.test(password))
+    if (!passwordRegex.test(password)) {
       return res.status(400).json({
         message:
           "Password must be at least 8 characters long, contain uppercase, lowercase, and a number",
       });
+    }
+
+    if (!["admin", "super admin"].includes(roleRaw)) {
+      return res.status(400).json({ message: "Invalid admin role" });
+    }
 
     const existingAdmin = await Admin.findOne({ email });
-    if (existingAdmin) return res.status(400).json({ message: "Email already registered" });
+    if (existingAdmin) {
+      return res.status(400).json({ message: "Email already registered" });
+    }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
     const newAdmin = await Admin.create({
-      name: name.trim(),
-      email: email.trim().toLowerCase(),
+      name,
+      email,
       password: hashedPassword,
-      role: role || "admin",
+      role: roleRaw,
+      isActive: true,
     });
 
     res.status(201).json({
       message: "Admin created successfully",
-      admin: { id: newAdmin._id, name: newAdmin.name, email: newAdmin.email, role: newAdmin.role },
+      admin: {
+        id: newAdmin._id,
+        name: newAdmin.name,
+        email: newAdmin.email,
+        role: newAdmin.role,
+      },
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Create Admin Error");
   }
 };
 
-// ---------------- Get All Admins (with Pagination + Search) ----------------
-// ---------------- Get All Admins (Exclude Super Admin) ----------------
+// ---------------- Get All Admins (with Pagination + Search, Exclude Super Admin) ----------------
 export const getAdmins = async (req, res) => {
   try {
-    let { page, limit, search = "", status } = req.query;
+    const { search = "", status } = req.query;
 
-    // Only find users with role 'admin' (not super admin)
-    const query = {
-      role: "admin",
-      $or: [
-        { name: { $regex: search, $options: "i" } },
-        { email: { $regex: search, $options: "i" } },
-      ],
-    };
-    if (status && ["Active", "Inactive"].includes(status)) {
+    const query = { role: "admin", isActive: { $ne: false } };
+    if (typeof search === "string" && search.trim()) {
+      const regex = { $regex: escapeRegex(search.trim()), $options: "i" };
+      query.$or = [{ name: regex }, { email: regex }];
+    }
+    if (typeof status === "string" && ["Active", "Inactive"].includes(status)) {
       query.status = status;
     }
 
-    const total = await Admin.countDocuments(query);
+    const { page, limit, skip } = parsePagination(req.query, {
+      defaultLimit: 100,
+      maxLimit: 500,
+    });
 
-    // If limit is not provided, return all admins
-    if (!limit) {
-      const admins = await Admin.find(query).select("-password");
-      return res.status(200).json({
-        total,
-        admins,
-      });
-    }
+    const [admins, total] = await Promise.all([
+      Admin.find(query).select("-password").sort({ createdAt: -1 }).skip(skip).limit(limit),
+      Admin.countDocuments(query),
+    ]);
 
-    // If limit is provided, do pagination
-    page = parseInt(page) || 1;
-    limit = parseInt(limit) || 10;
-
-    const admins = await Admin.find(query)
-      .select("-password")
-      .skip((page - 1) * limit)
-      .limit(limit);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
 
     res.status(200).json({
       page,
       limit,
       total,
-      totalPages: Math.ceil(total / limit),
+      totalPages,
+      pagination: { page, limit, total, totalPages },
       admins,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Get Admins Error");
   }
 };
-
-
 
 // ---------------- Get Admin by ID ----------------
 export const getAdminById = async (req, res) => {
   try {
-    const admin = await Admin.findById(req.params.id).select("-password");
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid admin ID" });
+    }
+
+    const callerRole = (req.user.role || "").toLowerCase();
+    if (callerRole !== "super admin" && req.user.id !== req.params.id) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    const admin = await Admin.findOne({ _id: req.params.id, isActive: { $ne: false } }).select("-password");
     if (!admin) return res.status(404).json({ message: "Admin not found" });
     res.status(200).json(admin);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Get Admin Error");
   }
 };
 
-// ---------------- Update Admin (Super Admin + Admin) ----------------
+// ---------------- Update Admin (Super Admin only) ----------------
 export const updateAdmin = async (req, res) => {
   try {
-    const { name, email, password, role, status } = req.body;
-
-    const admin = await Admin.findById(req.params.id);
-    if (!admin) return res.status(404).json({ message: "Admin not found" });
-
-    // Update name
-    if (name) admin.name = name.trim();
-
-    // Update email with validation
-    if (email) {
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(email))
-        return res.status(400).json({ message: "Invalid email format" });
-      admin.email = email.trim().toLowerCase();
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid admin ID" });
     }
 
-    // Update password with validation
+    const admin = await Admin.findOne({ _id: req.params.id, isActive: { $ne: false } });
+    if (!admin) return res.status(404).json({ message: "Admin not found" });
+
+    const name = asNonEmptyString(req.body?.name);
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const roleRaw = typeof req.body?.role === "string" ? req.body.role.trim().toLowerCase() : null;
+    const status = req.body?.status;
+
+    if (name) admin.name = name;
+
+    if (emailRaw) {
+      const cleanEmail = emailRaw.toLowerCase();
+      if (!emailRegex.test(cleanEmail)) {
+        return res.status(400).json({ message: "Invalid email format" });
+      }
+      const duplicate = await Admin.findOne({ email: cleanEmail, _id: { $ne: admin._id } });
+      if (duplicate) {
+        return res.status(400).json({ message: "Email already in use" });
+      }
+      admin.email = cleanEmail;
+    }
+
     if (password) {
-      const passwordRegex = /^(?=.*[A-Z])(?=.*[a-z])(?=.*\d).{8,}$/;
-      if (!passwordRegex.test(password))
+      if (!passwordRegex.test(password)) {
         return res.status(400).json({
           message:
             "Password must be at least 8 characters long, contain uppercase, lowercase, and a number",
         });
+      }
       admin.password = await bcrypt.hash(password, 10);
     }
 
-    // Update role (allow changing Super Admin role if needed)
-    if (role && ["admin", "super admin"].includes(role.toLowerCase())) {
-      admin.role = role.toLowerCase();
+    if (roleRaw && ["admin", "super admin"].includes(roleRaw)) {
+      if (admin.role === "super admin" && roleRaw !== "super admin") {
+        const superAdminCount = await Admin.countDocuments({
+          role: "super admin",
+          status: "Active",
+          isActive: { $ne: false },
+        });
+        if (superAdminCount <= 1) {
+          return res
+            .status(400)
+            .json({ message: "Cannot demote the last active Super Admin" });
+        }
+      }
+      admin.role = roleRaw;
     }
 
-    // Update status
-    if (status && ["Active", "Inactive"].includes(status)) {
+    if (typeof status === "string" && ["Active", "Inactive"].includes(status)) {
+      if (admin.role === "super admin" && status === "Inactive") {
+        const activeSuperAdmins = await Admin.countDocuments({
+          role: "super admin",
+          status: "Active",
+          isActive: { $ne: false },
+        });
+        if (activeSuperAdmins <= 1) {
+          return res
+            .status(400)
+            .json({ message: "Cannot deactivate the last active Super Admin" });
+        }
+      }
       admin.status = status;
     }
 
@@ -252,29 +390,38 @@ export const updateAdmin = async (req, res) => {
       },
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Update Admin Error");
   }
 };
 
-// ---------------- Delete Admin (Super Admin only) ----------------
+// ---------------- Soft Delete Admin (Super Admin only) ----------------
 export const deleteAdmin = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid admin ID" });
+    }
+
     if (req.user.id === req.params.id) {
       return res.status(400).json({ message: "You cannot delete yourself" });
     }
 
-    const admin = await Admin.findById(req.params.id);
+    const admin = await Admin.findOne({ _id: req.params.id, isActive: { $ne: false } });
     if (!admin) {
       return res.status(404).json({ message: "Admin not found" });
     }
 
-    // ❗ Completely delete from MongoDB
-    await Admin.findByIdAndDelete(req.params.id);
+    if (admin.role === "super admin") {
+      return res.status(403).json({ message: "Cannot delete a Super Admin account" });
+    }
 
-    res.status(200).json({ message: "Admin deleted successfully" });
+    admin.isActive = false;
+    admin.status = "Inactive";
+    admin.deletedAt = new Date();
+    admin.deletedBy = req.user.id;
+    await admin.save();
+
+    res.status(200).json({ message: "Admin deactivated successfully" });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Delete Admin Error");
   }
 };
-
-

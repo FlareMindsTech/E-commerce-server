@@ -10,13 +10,20 @@
   <button id="payButton">Pay Now</button>
 
   <script>
-    const JWT_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6IjY5MmZlY2Y0ZTc0Nzk5ZjMyNGI4M2MxYyIsInJvbGUiOiJ1c2VyIiwiaWF0IjoxNzY1NDI5OTUxLCJleHAiOjE3NjU1MTYzNTF9.Rrpfv92YTq2l4PkWnKvaTRWuY_53jbSJ_gFVqiAC61c";      
-    const ORDER_ID = "69393460fe65d3a148effec7";
+    // Provide token and order ID dynamically via query params or prompt for manual testing
+    const params = new URLSearchParams(window.location.search);
+    const JWT_TOKEN = params.get("token") || "";
+    const ORDER_ID = params.get("orderId") || "";
+    const API_BASE = params.get("api") || window.location.origin;
 
     document.getElementById("payButton").onclick = async function () {
       try {
+        if (!JWT_TOKEN || !ORDER_ID) {
+          alert("Provide ?token=...&orderId=... query parameters to test payment.");
+          return;
+        }
         // 1️⃣ Create payment from backend
-        const res = await fetch("https://server-e-fx6s.onrender.com/api/payments/create", {
+        const res = await fetch(`${API_BASE}/api/payments/create`, {
           method: "POST",
           headers: { 
             "Content-Type": "application/json",
@@ -34,14 +41,14 @@
 
         // 2️⃣ Razorpay Checkout
         const options = {
-          key: "rzp_test_RNjlc0vHMbznn4",    // ✔ TEST KEY (matches backend)
+          key: params.get("key") || "", // Pass ?key=rzp_test_... matching server environment
           amount: data.payment.amount * 100,
           currency: "INR",
           name: "Your Store",
           description: "Test Payment",
           order_id: data.razorpayOrder.id,
           handler: async function (response) {
-            const verifyRes = await fetch("https://server-e-fx6s.onrender.com/api/payments/verify", {
+            const verifyRes = await fetch(`${API_BASE}/api/payments/verify`, {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",

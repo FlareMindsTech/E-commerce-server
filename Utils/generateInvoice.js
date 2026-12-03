@@ -129,7 +129,7 @@ export const generateInvoicePDF = async (order) => {
     doc.font("Helvetica").fillColor("#111");
 
     order.orderItems.forEach((item, index) => {
-      const productName = item.product?.name || "Unknown Product";
+      const productName = item.productName || item.product?.name || "Unknown Product";
       const price = item.price || 0;
       const qty = item.quantity || 1;
       const total = price * qty;

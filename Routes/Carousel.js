@@ -9,12 +9,18 @@ import {
 
 const router = express.Router();
 
+const carouselUploadFields = upload.fields([
+  { name: "images", maxCount: 10 },
+  { name: "image", maxCount: 10 },
+  { name: "file", maxCount: 10 },
+]);
+
 // ✅ Admin uploads carousel images
 router.post(
   "/upload",
   Auth,
   authorizeRoles("super admin","admin"),
-  upload.any(),
+  carouselUploadFields,
   uploadCarouselImages
 );
 

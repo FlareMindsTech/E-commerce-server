@@ -41,4 +41,7 @@ const reportSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+reportSchema.index({ user: 1, createdAt: -1 });
+reportSchema.index({ createdAt: -1 });
+
 export default mongoose.model("Report", reportSchema);

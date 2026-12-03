@@ -62,6 +62,18 @@ const userSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
     resetPasswordToken: String,
     resetPasswordExpire: Date,
   },
@@ -89,5 +101,8 @@ userSchema.pre("save", async function (next) {
 userSchema.methods.comparePassword = async function (enteredPassword) {
   return await bcrypt.compare(enteredPassword, this.password);
 };
+
+userSchema.index({ resetPasswordToken: 1 });
+userSchema.index({ role: 1, status: 1 });
 
 export default mongoose.model("User", userSchema);

@@ -1,18 +1,19 @@
-import express from 'express';
-import mongoose from 'mongoose';
-import dotenv from 'dotenv';
-import cors from 'cors';
+import express from "express";
+import mongoose from "mongoose";
+import dotenv from "dotenv";
+import cors from "cors";
+import helmet from "helmet";
+import { fileURLToPath } from "url";
 import path from "path";
 
-const app = express();
-
-import userRoutes from './Routes/User.js';
-import adminRoutes from './Routes/Admin.js';  
-import addressRoutes from './Routes/Address.js';
-import cartRoutes from './Routes/CartItem.js';
-import categoryRoutes from './Routes/Category.js';
-import productRoutes from './Routes/Product.js';
-import wishListRoutes from './Routes/WishList.js';
+import userRoutes from "./Routes/User.js";
+import adminRoutes from "./Routes/Admin.js";
+import adminDashboardRoutes from "./Routes/AdminDashboard.js";
+import addressRoutes from "./Routes/Address.js";
+import cartRoutes from "./Routes/CartItem.js";
+import categoryRoutes from "./Routes/Category.js";
+import productRoutes from "./Routes/Product.js";
+import wishListRoutes from "./Routes/WishList.js";
 import reviewRoutes from "./Routes/Review.js";
 import reportRoutes from "./Routes/Report.js";
 import orderItemRoutes from "./Routes/OrderItem.js";
@@ -21,35 +22,150 @@ import orderRoutes from "./Routes/Order.js";
 import paymentRoutes from "./Routes/Payment.js";
 import notificationRoutes from "./Routes/Notification.js";
 import carouselRoutes from "./Routes/Carousel.js";
-
+import colorRoutes from "./Routes/Color.js";
+import { apiLimiter } from "./Middleware/rateLimiter.js";
+import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
+import { startReservationExpiryWorker } from "./Utils/reservationExpiry.js";
+import { ensureSeededColors } from "./Utils/seedColors.js";
 
 dotenv.config();
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(cors());  
 
+const app = express();
+app.set("trust proxy", 1);
 
-mongoose.set("strictQuery", false);
-mongoose.connect(process.env.MONGO_URI)
-  .then(() => console.log("You! Connected to MongoDB..."))
-  .catch((err) =>
-    console.error("Could not connect to MongoDB... " + err.message)
-  );
+// Security headers
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  })
+);
 
-//  mongoose.connect('mongodb+srv://flaremindstech:flareminds%401308@cluster0.12wutsc.mongodb.net/Billingnew?retryWrites=true&w=majority&appName=Cluster0')
-// .then(() => console.log('Connected to MongoDB Atlas...'))
-// .catch(err => console.error('Could not connect to MongoDB...'));
+// Structured request logging + correlation ID
+app.use(requestLoggerMiddleware);
 
-// Routes
-// app.use('/api/users', userRoutes);
+// Strict origin allowlist CORS configuration
+const buildAllowedOrigins = () => {
+  const configured = [
+    process.env.CLIENT_URL,
+    
+    process.env.API_URL,
+    process.env.BACKEND_URL,
+    ...(process.env.ALLOWED_ORIGINS || "").split(","),
+  ]
+    .map((v) => String(v || "").trim().replace(/\/+$/, ""))
+    .filter(Boolean);
 
+  if (configured.length === 0) {
+    configured.push(
+      "https://labelaadvi.com",
+      "https://www.labelaadvi.com",
+      "https://admin.labelaadvi.com",
+      "https://api.labelaadvi.com"
+    );
+  } else {
+    configured.push("https://api.labelaadvi.com");
+  }
 
-app.get("/", (req, res) => {
-  res.send("welcome to Billing Software Server"); 
+  if (process.env.NODE_ENV !== "production") {
+    configured.push(
+      "http://localhost:3000",
+      "http://localhost:3001",
+      "http://localhost:5173",
+      "http://127.0.0.1:3000",
+      "http://127.0.0.1:3001"
+    );
+  }
+  return new Set(configured);
+};
+
+export const isOriginAllowed = (origin, allowedOrigins = buildAllowedOrigins()) => {
+  if (!origin) return true; // Non-browser tools, health checks, Razorpay webhooks
+  const clean = String(origin).trim().replace(/\/+$/, "");
+  if (allowedOrigins.has(clean)) return true;
+  if (
+    process.env.NODE_ENV !== "production" &&
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(clean)
+  ) {
+    return true;
+  }
+  return false;
+};
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (isOriginAllowed(origin)) {
+        return callback(null, true);
+      }
+      const err = new Error("CORS policy: Origin not allowed");
+      err.status = 403;
+      err.code = "CORS_ORIGIN_DENIED";
+      return callback(err);
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "token",
+      "X-Request-Id",
+      "x-razorpay-signature",
+      "x-razorpay-event-id",
+      "x-bootstrap-secret",
+    ],
+  })
+);
+
+// Capture raw body buffer for Razorpay webhook HMAC verification
+app.use(
+  express.json({
+    limit: "2mb",
+    verify: (req, _res, buf) => {
+      if (buf && buf.length) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
+app.use(express.urlencoded({ extended: true, limit: "2mb" }));
+
+// Global API rate limit (exclude Razorpay webhook so payment notifications are never throttled)
+app.use("/api", (req, res, next) => {
+  if (req.path === "/payments/webhook") return next();
+  return apiLimiter(req, res, next);
+});
+
+app.get("/", (_req, res) => {
+  res.json({ status: "ok", service: "ecommerce-server" });
+});
+
+// Liveness & readiness health probes
+app.get("/health", (_req, res) => {
+  res.status(200).json({
+    status: "ok",
+    uptimeSeconds: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get("/ready", (_req, res) => {
+  const readyState = mongoose.connection.readyState;
+  const states = { 0: "disconnected", 1: "connected", 2: "connecting", 3: "disconnecting" };
+  if (readyState === 1) {
+    return res.status(200).json({
+      status: "ready",
+      dbState: states[readyState] || "connected",
+    });
+  }
+  return res.status(503).json({
+    status: "not_ready",
+    dbState: states[readyState] || "unknown",
+  });
 });
 
 app.use("/api/users", userRoutes);
 app.use("/api/admins", adminRoutes);
+app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/addresses", addressRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/categories", categoryRoutes);
@@ -63,11 +179,81 @@ app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/carousel", carouselRoutes);
+app.use("/api/colors", colorRoutes);
 
+// 404 handler for unknown routes
+app.use((_req, res) => {
+  res.status(404).json({ success: false, message: "Route not found", code: "NOT_FOUND" });
+});
 
-// All media and images are hosted directly on Bunny CDN (process.env.BUNNY_CDN_URL)
+// Standardized global error handler (prevents leaking stack traces or internal errors)
+app.use((err, req, res, _next) => {
+  if (err?.name === "MulterError") {
+    return res
+      .status(400)
+      .json({ success: false, message: err.message, code: "UPLOAD_ERROR" });
+  }
+  if (err?.type === "entity.parse.failed") {
+    return res
+      .status(400)
+      .json({ success: false, message: "Invalid JSON payload", code: "INVALID_JSON" });
+  }
+  if (
+    err?.message &&
+    (err.message.includes("Only .jpg") ||
+      err.message.includes("Only image files") ||
+      err.message.includes("Unsupported or corrupted image") ||
+      err.message.includes("extension does not match"))
+  ) {
+    return res
+      .status(400)
+      .json({ success: false, message: err.message, code: "INVALID_FILE_TYPE" });
+  }
+  const status = err?.status || 500;
+  if (status >= 500) {
+    logger.error("Unhandled Server Error", {
+      requestId: req?.requestId,
+      message: err?.message || String(err),
+    });
+  }
+  return res.status(status).json({
+    success: false,
+    message: status >= 500 ? "Internal server error" : err.message || "Request error",
+    code: err?.code || (status >= 500 ? "INTERNAL_ERROR" : "REQUEST_ERROR"),
+  });
+});
 
+const isMainModule = (() => {
+  try {
+    const currentFile = path.resolve(fileURLToPath(import.meta.url));
+    const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : "";
+    return currentFile === entryFile;
+  } catch {
+    return false;
+  }
+})();
 
+if (isMainModule && process.env.NODE_ENV !== "test") {
+  mongoose.set("strictQuery", false);
+  mongoose
+    .connect(process.env.MONGO_URI)
+    .then(async () => {
+      logger.info("Connected to MongoDB");
+      try {
+        await ensureSeededColors();
+        logger.info("Main color palette verified");
+      } catch (seedErr) {
+        logger.error("Failed to seed main colors", { error: seedErr?.message });
+      }
+      startReservationExpiryWorker();
+    })
+    .catch((err) => {
+      logger.error("Could not connect to MongoDB", { error: err?.message });
+      process.exit(1);
+    });
 
-const PORT = process.env.PORT || 7000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+  const PORT = process.env.PORT || 7000;
+  app.listen(PORT, () => logger.info(`Server running on port ${PORT}`));
+}
+
+export default app;

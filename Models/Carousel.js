@@ -7,9 +7,9 @@ const carouselSchema = new mongoose.Schema(
         trim: true,
         validate: {
           validator: (v) =>
-            /^https?:\/\/.*\.(jpeg|jpg|png|webp)$/i.test(v),
+            /^https?:\/\/.+\.(jpeg|jpg|png|webp|avif|gif)(\?.*)?$/i.test(v),
           message:
-            "Image must be a valid URL and end with .jpeg, .jpg, .png, or .webp",
+            "Image must be a valid URL ending with .jpeg, .jpg, .png, .webp, .avif, or .gif",
         },
       },
     ],

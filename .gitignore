@@ -5,8 +5,8 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Package files (if you want to ignore them)
-package-lock.json
+# Package files (lockfile must be committed for reproducible npm ci)
+# package-lock.json
 
 # Environment variables
 .env

@@ -40,4 +40,6 @@ cartItemSchema.pre("save", function (next) {
   next();
 });
 
+cartItemSchema.index({ user: 1, product: 1, variant: 1 }, { unique: true });
+
 export default mongoose.model("CartItem", cartItemSchema);

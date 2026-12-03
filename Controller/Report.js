@@ -2,55 +2,74 @@ import Report from "../Models/Report.js";
 import User from "../Models/User.js";
 import Admin from "../Models/Admin.js";
 import { sendEmail } from "../Utils/sendEmail.js";
+import {
+  isValidObjectId,
+  asNonEmptyString,
+  parsePagination,
+  handleControllerError,
+} from "../Utils/validation.js";
+
+const escapeHtml = (str) =>
+  String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 
 // Create Report & Notify Admins
 export const createReport = async (req, res) => {
   try {
-    const { name, email, phone, message, label } = req.body;
+    const name = asNonEmptyString(req.body?.name);
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const phone = asNonEmptyString(req.body?.phone);
+    const message = asNonEmptyString(req.body?.message);
+    const label = ["work", "other"].includes(req.body?.label) ? req.body.label : "other";
 
-    // 1️⃣ Get logged-in user ID from Auth middleware
+    if (!name || !emailRaw || !message) {
+      return res.status(400).json({ message: "Name, email, and message are required" });
+    }
+
     const userId = req.user?.id;
     if (!userId) {
       return res.status(401).json({ message: "Unauthorized: User not logged in" });
     }
 
-    // 2️⃣ Validate user
     const checkUser = await User.findById(userId);
     if (!checkUser) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    // 3️⃣ Create report
     const report = await Report.create({
       user: userId,
       name,
-      email,
-      phone,
+      email: emailRaw.toLowerCase(),
+      phone: phone || undefined,
       message,
       label,
     });
 
-    // 4️⃣ Find admins
-    const admins = await Admin.find({ role: { $in: ["super admin", "admin"] } });
-    const adminEmails = admins.map(a => a.email);
+    const admins = await Admin.find({
+      role: { $in: ["super admin", "admin"] },
+      status: "Active",
+    });
+    const adminEmails = admins.map((a) => a.email).filter(Boolean);
 
     if (adminEmails.length > 0) {
       const subject = `New Report Submitted by ${name}`;
       const html = `
         <h2>New Report Notification</h2>
-        <p><strong>User:</strong> ${name} (${email})</p>
-        <p><strong>Phone:</strong> ${phone || "N/A"}</p>
-        <p><strong>Label:</strong> ${label}</p>
+        <p><strong>User:</strong> ${escapeHtml(name)} (${escapeHtml(emailRaw)})</p>
+        <p><strong>Phone:</strong> ${escapeHtml(phone || "N/A")}</p>
+        <p><strong>Label:</strong> ${escapeHtml(label)}</p>
         <p><strong>Message:</strong></p>
-        <p>${message}</p>
+        <p>${escapeHtml(message)}</p>
       `;
 
       try {
-        // Send emails to all admins concurrently
         await Promise.all(
-          adminEmails.map(adminEmail => sendEmail(adminEmail, subject, message, html))
+          adminEmails.map((adminEmail) => sendEmail(adminEmail, subject, message, html))
         );
-        console.log("All admin emails sent successfully!");
       } catch (emailErr) {
         console.error("Error sending emails to admins:", emailErr.message);
       }
@@ -60,45 +79,73 @@ export const createReport = async (req, res) => {
       message: "Report created successfully and admin notified",
       report,
     });
-
   } catch (error) {
-    console.error("Error creating report:", error.message);
-    res.status(500).json({ message: "Error creating report", error: error.message });
+    return handleControllerError(res, error, "Create Report Error");
   }
 };
 
-// Get all Reports
+// Get all Reports (Admin only, paginated)
 export const getReports = async (req, res) => {
   try {
-    const reports = await Report.find().populate("user", "name email");
-    res.status(200).json({ count: reports.length, reports });
+    const { page, limit, skip } = parsePagination(req.query, {
+      defaultLimit: 20,
+      maxLimit: 200,
+    });
+
+    const [reports, total] = await Promise.all([
+      Report.find()
+        .populate("user", "firstName lastName email")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      Report.countDocuments(),
+    ]);
+
+    res.status(200).json({
+      count: total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      reports,
+    });
   } catch (error) {
-    res.status(500).json({ message: "Error fetching reports", error: error.message });
+    return handleControllerError(res, error, "Get Reports Error");
   }
 };
 
-// Get single Report by ID
+// Get single Report by ID (Admin only)
 export const getReportById = async (req, res) => {
   try {
-    const report = await Report.findById(req.params.id).populate("user", "name email");
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid report ID" });
+    }
+
+    const report = await Report.findById(req.params.id).populate(
+      "user",
+      "firstName lastName email"
+    );
     if (!report) {
       return res.status(404).json({ message: "Report not found" });
     }
     res.status(200).json(report);
   } catch (error) {
-    res.status(500).json({ message: "Error fetching report", error: error.message });
+    return handleControllerError(res, error, "Get Report Error");
   }
 };
 
-// Delete Report
+// Delete Report (Admin only)
 export const deleteReport = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid report ID" });
+    }
+
     const report = await Report.findByIdAndDelete(req.params.id);
     if (!report) {
       return res.status(404).json({ message: "Report not found" });
     }
     res.status(200).json({ message: "Report deleted successfully" });
   } catch (error) {
-    res.status(500).json({ message: "Error deleting report", error: error.message });
+    return handleControllerError(res, error, "Delete Report Error");
   }
 };

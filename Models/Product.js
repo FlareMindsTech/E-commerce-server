@@ -1,72 +1,50 @@
 import mongoose from "mongoose";
 
+const normalizeStringArray = (val) => {
+  if (Array.isArray(val)) {
+    return val.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof val === "string" && val.trim()) {
+    return val
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+};
+
 // Variant sub-schema
 const variantSchema = new mongoose.Schema({
-   color: {
+  colorName: {
+    type: String,
+    trim: true,
+    default: "",
+  },
+  mainColorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Color",
+    default: null,
+  },
+  color: {
     type: [String],
-    enum: ["Red", "Blue", "Green", "Black", "White", "Yellow", "Pink", "Gray","Maroon","Purple" ],
-    default: ["Blue", "Black","Maroon","Red"], // ✅ Default color options
+    default: [],
+    set: normalizeStringArray,
     validate: {
-      validator: (arr) => Array.isArray(arr) && arr.length > 0,
+      validator: function (arr) {
+        return (Array.isArray(arr) && arr.length > 0) || Boolean(this.colorName && String(this.colorName).trim());
+      },
       message: "At least one color is required",
     },
   },
   size: {
     type: [String],
-    size: {
-  type: String,
-  enum: [
-    // Universal / Free
-    "ALL",
-    "FREE",
-    "ONE_SIZE",
-
-    // Alpha Sizes
-    "XXS",
-    "XS",
-    "S",
-    "M",
-    "L",
-    "XL",
-    "XXL",
-    "3XL",
-    "4XL",
-    "5XL",
-    // Numeric Sizes (Common Apparel)
-    "28",
-    "30",
-    "32",
-    "34",
-    "36",
-    "38",
-    "40",
-    "42",
-    "44",
-
-    // Shoe Sizes (Optional – India/UK)
-    "4",
-    "5",
-    "6",
-    "7",
-    "8",
-    "9",
-    "10",
-    "11",
-
-    // Kids Sizes
-    "KIDS",
-    "BABY"
-  ],
-  required: true
-}
-,
-    default: ["S", "M", "L","XL"], // ✅ Default size options
+    default: ["S", "M", "L", "XL"],
+    set: normalizeStringArray,
     validate: {
       validator: (arr) => Array.isArray(arr) && arr.length > 0,
       message: "At least one size is required",
     },
   },
-  
   sku: {
     type: String,
     required: [true, "SKU is required"],
@@ -119,8 +97,10 @@ const productSchema = new mongoose.Schema(
           trim: true,
           required: true,
           validate: {
-            validator: (v) => /^https?:\/\/.*\.(jpeg|jpg|png|webp)$/i.test(v),
-            message: "Image must be a valid URL ending with .jpeg, .jpg, .png, or .webp",
+            validator: (v) =>
+              /^https?:\/\/.+\.(jpeg|jpg|png|webp|avif|gif)(\?.*)?$/i.test(v),
+            message:
+              "Image must be a valid URL ending with .jpeg, .jpg, .png, .webp, .avif, or .gif",
           },
         },
         public_id: {
@@ -135,9 +115,27 @@ const productSchema = new mongoose.Schema(
       enum: ["Available", "Out of Stock", "Discontinued"],
       default: "Available",
     },
-    variants: [variantSchema], // Multiple variants
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    variants: [variantSchema],
   },
   { timestamps: true }
 );
+
+productSchema.index({ category: 1, status: 1, isActive: 1 });
+productSchema.index({ status: 1, isActive: 1, createdAt: -1 });
+productSchema.index({ "variants.sku": 1 });
+productSchema.index({ "variants.mainColorId": 1 });
+productSchema.index({ name: 1 });
 
 export default mongoose.model("Product", productSchema);

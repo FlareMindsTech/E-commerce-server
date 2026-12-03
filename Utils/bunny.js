@@ -79,6 +79,52 @@ export async function deleteFromBunny(pathOrUrl) {
   }
 }
 
+const ALLOWED_FOLDERS = new Set(["products", "carousel", "profile", "categories", "uploads"]);
+const ALLOWED_EXT_TO_MIME = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+};
+
+export function detectImageTypeFromBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { ext: ".jpg", mime: "image/jpeg" };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { ext: ".png", mime: "image/png" };
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return { ext: ".webp", mime: "image/webp" };
+  }
+  // AVIF: ....ftypavif or ....ftypavis
+  if (buffer.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = buffer.subarray(8, 12).toString("ascii").toLowerCase();
+    if (brand === "avif" || brand === "avis" || brand === "mif1") {
+      return { ext: ".avif", mime: "image/avif" };
+    }
+  }
+  return null;
+}
+
 /**
  * Custom Multer Storage Engine for Bunny Storage
  */
@@ -94,35 +140,33 @@ class BunnyStorageEngine {
     file.stream.on("end", async () => {
       try {
         const buffer = Buffer.concat(chunks);
+        const detected = detectImageTypeFromBuffer(buffer);
+        if (!detected) {
+          const err = new Error("Unsupported or corrupted image file content");
+          err.status = 400;
+          return cb(err);
+        }
 
-        // Determine destination folder
-        let folder = "uploads";
+        // Determine destination folder from whitelist only (never trust raw req.body.folder paths)
+        let candidateFolder = "uploads";
         if (typeof this.folder === "function") {
-          folder = this.folder(req, file);
+          candidateFolder = this.folder(req, file);
         } else if (this.folder) {
-          folder = this.folder;
-        } else if (req.body && req.body.folder) {
-          folder = req.body.folder;
+          candidateFolder = this.folder;
         } else if (req.baseUrl) {
-          if (req.baseUrl.includes("product")) folder = "products";
-          else if (req.baseUrl.includes("carousel")) folder = "carousel";
-          else if (req.baseUrl.includes("user")) folder = "profile";
-          else if (req.baseUrl.includes("category")) folder = "categories";
+          if (req.baseUrl.includes("product")) candidateFolder = "products";
+          else if (req.baseUrl.includes("carousel")) candidateFolder = "carousel";
+          else if (req.baseUrl.includes("user")) candidateFolder = "profile";
+          else if (req.baseUrl.includes("categor")) candidateFolder = "categories";
+        } else if (typeof req.body?.folder === "string") {
+          candidateFolder = req.body.folder.trim().toLowerCase();
         }
 
-        let ext = (path.extname(file.originalname) || "").toLowerCase();
-        if (!ext) {
-          if (file.mimetype === "image/jpeg") ext = ".jpg";
-          else if (file.mimetype === "image/png") ext = ".png";
-          else if (file.mimetype === "image/webp") ext = ".webp";
-          else if (file.mimetype === "image/gif") ext = ".gif";
-          else ext = ".jpg";
-        }
-
-        const uniqueName = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}${ext}`;
+        const folder = ALLOWED_FOLDERS.has(candidateFolder) ? candidateFolder : "uploads";
+        const uniqueName = `${Date.now()}-${crypto.randomBytes(6).toString("hex")}${detected.ext}`;
         const relativePath = `${folder}/${uniqueName}`;
 
-        const publicUrl = await uploadToBunny(buffer, relativePath, file.mimetype);
+        const publicUrl = await uploadToBunny(buffer, relativePath, detected.mime);
 
         cb(null, {
           path: publicUrl,
@@ -130,7 +174,7 @@ class BunnyStorageEngine {
           filename: relativePath,
           public_id: relativePath,
           size: buffer.length,
-          mimetype: file.mimetype,
+          mimetype: detected.mime,
         });
       } catch (err) {
         cb(err);
@@ -150,19 +194,32 @@ class BunnyStorageEngine {
 }
 
 const fileFilter = (req, file, cb) => {
-  const allowedExtensions = /\.(jpeg|jpg|png|webp|avif|gif|svg)$/i;
-  const ext = path.extname(file.originalname).toLowerCase();
-  if (allowedExtensions.test(ext) || file.mimetype?.startsWith("image/")) {
-    cb(null, true);
-  } else {
-    cb(new Error("Only image files (.jpeg, .jpg, .png, .webp, .avif, .gif, .svg) are allowed"), false);
+  const ext = path.extname(file.originalname || "").toLowerCase();
+  const mime = (file.mimetype || "").toLowerCase();
+
+  // Explicitly block SVG and arbitrary MIME types
+  if (ext === ".svg" || mime.includes("svg") || !ALLOWED_EXT_TO_MIME[ext]) {
+    const err = new Error("Only .jpg, .jpeg, .png, .webp, and .avif image files are allowed");
+    err.status = 400;
+    return cb(err, false);
   }
+
+  if (mime !== ALLOWED_EXT_TO_MIME[ext] && !(ext === ".jpg" && mime === "image/jpg")) {
+    const err = new Error("Image file extension does not match its MIME type");
+    err.status = 400;
+    return cb(err, false);
+  }
+
+  cb(null, true);
 };
 
 export const upload = multer({
   storage: new BunnyStorageEngine(),
   fileFilter,
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15MB limit
+  limits: {
+    fileSize: Number(process.env.UPLOAD_MAX_FILE_SIZE || 15 * 1024 * 1024),
+    files: Number(process.env.UPLOAD_MAX_FILES || 10),
+  },
 });
 
 export default upload;

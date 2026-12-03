@@ -1,10 +1,18 @@
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import User from "../Models/User.js";
+import Order from "../Models/Order.js";
 import { sendEmail } from "../Utils/sendEmail.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
-import fs from "fs";
-import path from "path";
+import { logger } from "../Utils/logger.js";
+import {
+  isValidObjectId,
+  asNonEmptyString,
+  escapeRegex,
+  parsePagination,
+  extractUploadedFiles,
+  handleControllerError,
+} from "../Utils/validation.js";
 
 // JWT Token
 const generateToken = (id, role) => {
@@ -14,18 +22,30 @@ const generateToken = (id, role) => {
 // ---------------- Register ----------------
 export const registerUser = async (req, res) => {
   try {
-    const { firstName, lastName, phone, email, password, confirmPassword, profileImage } = req.body;
+    const firstName = asNonEmptyString(req.body?.firstName);
+    const lastName = asNonEmptyString(req.body?.lastName);
+    const phone = asNonEmptyString(req.body?.phone);
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const password = typeof req.body?.password === "string" ? req.body.password : null;
+    const confirmPassword =
+      typeof req.body?.confirmPassword === "string" ? req.body.confirmPassword : null;
+    const profileImage =
+      typeof req.body?.profileImage === "string" ? req.body.profileImage.trim() : "";
+
+    if (!firstName || !lastName || !phone || !emailRaw || !password) {
+      return res.status(400).json({ message: "All required fields must be provided" });
+    }
+
+    const email = emailRaw.toLowerCase();
 
     if (password !== confirmPassword) {
       return res.status(400).json({ message: "Passwords do not match" });
     }
 
-    const emailRegex = /\S+@\S+\.\S+/;
+    const emailRegex = /^\S+@\S+\.\S+$/;
     if (!emailRegex.test(email)) {
       return res.status(400).json({ message: "Invalid email format" });
     }
-    
-    
 
     const phoneRegex = /^[0-9]{10}$/;
     if (!phoneRegex.test(phone)) {
@@ -33,10 +53,11 @@ export const registerUser = async (req, res) => {
     }
 
     const passwordRegex = /^(?=.*[A-Za-z])(?=.*\d).{6,}$/;
-if (!passwordRegex.test(password)) {
-  return res.status(400).json({ message: "Password must contain at least one letter and one number" });
-}
-
+    if (!passwordRegex.test(password)) {
+      return res
+        .status(400)
+        .json({ message: "Password must contain at least one letter and one number" });
+    }
 
     let user = await User.findOne({ email });
     if (user) return res.status(400).json({ message: "Email already registered" });
@@ -44,34 +65,44 @@ if (!passwordRegex.test(password)) {
     user = await User.findOne({ phone });
     if (user) return res.status(400).json({ message: "Phone number already registered" });
 
-    await User.create({ firstName, lastName, phone, email, password, profileImage });
+    await User.create({ firstName, lastName, phone, email, password, profileImage, isActive: true });
 
     res.status(201).json({ message: "Registered successfully. You can login now." });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Register User Error");
   }
 };
 
 // ---------------- Login ----------------
 export const loginUser = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
 
-    const emailRegex = /\S+@\S+\.\S+/;
-    if (!emailRegex.test(email)) {
+    const emailRegex = /^\S+@\S+\.\S+$/;
+    if (!emailRaw || !emailRegex.test(emailRaw)) {
       return res.status(400).json({ message: "Invalid email format" });
     }
+    const email = emailRaw.toLowerCase();
 
     if (!password || password.length < 6) {
-      return res.status(400).json({ message: "Password must be at least 6 characters long" });
+      return res
+        .status(400)
+        .json({ message: "Password must be at least 6 characters long" });
     }
     const passwordRegex = /^(?=.*[A-Za-z])(?=.*\d).{6,}$/;
     if (!passwordRegex.test(password)) {
-      return res.status(400).json({ message: "Password must contain at least one letter and one number" });
+      return res
+        .status(400)
+        .json({ message: "Password must contain at least one letter and one number" });
     }
 
-    const user = await User.findOne({ email }).select("+password");
+    const user = await User.findOne({ email, isActive: { $ne: false } }).select("+password");
     if (!user) return res.status(400).json({ message: "Invalid email or password" });
+
+    if (user.status === "Inactive" || user.isActive === false) {
+      return res.status(403).json({ message: "Account is inactive. Please contact support." });
+    }
 
     const isMatch = await user.comparePassword(password);
     if (!isMatch) return res.status(400).json({ message: "Invalid email or password" });
@@ -79,30 +110,42 @@ export const loginUser = async (req, res) => {
     const token = generateToken(user._id, user.role);
     res.json({
       token,
-      id:user._id,
+      id: user._id,
       role: user.role,
       name: `${user.firstName} ${user.lastName}`,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      phone: user.phone,
       profileImage: user.profileImage,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Login User Error");
   }
 };
 
-// ---------------- Forgot Password ----------------
-// ---------------- Forgot Password ----------------
+// ---------------- Forgot Password (Non-Enumerating) ----------------
 export const forgotPassword = async (req, res) => {
   try {
-    const { email } = req.body;
-    const user = await User.findOne({ email });
-    if (!user) return res.status(404).json({ message: "User not found" });
+    const emailRaw = asNonEmptyString(req.body?.email);
+    if (!emailRaw || !/^\S+@\S+\.\S+$/.test(emailRaw)) {
+      return res.status(400).json({ message: "Valid email is required" });
+    }
+    const email = emailRaw.toLowerCase();
+    const genericMessage =
+      "If an account exists for that email, a password reset link has been sent.";
+
+    const user = await User.findOne({ email, isActive: { $ne: false } });
+    if (!user || user.status === "Inactive") {
+      return res.status(200).json({ success: true, message: genericMessage });
+    }
 
     const resetToken = crypto.randomBytes(20).toString("hex");
     user.resetPasswordToken = crypto.createHash("sha256").update(resetToken).digest("hex");
     user.resetPasswordExpire = Date.now() + 15 * 60 * 1000;
     await user.save();
 
-    const resetUrl = `${process.env.BASE_URL}/#/reset-password/${resetToken}`;
+    const baseUrl = (process.env.CLIENT_URL || "").replace(/\/+$/, "");
+    const resetUrl = `${baseUrl}/#/reset-password/${resetToken}`;
     const message = `Click here to reset your password: ${resetUrl}`;
 
     const htmlMessage = `
@@ -112,50 +155,60 @@ export const forgotPassword = async (req, res) => {
       <p>If you did not request this, please ignore this email.</p>
     `;
 
-    // ✅ Fixed function call
-    await sendEmail(user.email, "Password Reset", message, htmlMessage);
+    try {
+      await sendEmail(user.email, "Password Reset", message, htmlMessage);
+    } catch (emailErr) {
+      logger.error("Forgot password email send failed", {
+        userId: String(user._id),
+        error: emailErr?.message,
+      });
+    }
 
-    res.json({ message: "Password reset link sent to your email" });
+    res.status(200).json({ success: true, message: genericMessage });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Forgot Password Error");
   }
 };
 
 // ---------------- Reset Password ----------------
-
-// ---------------- Reset Password ----------------
 export const resetPassword = async (req, res) => {
   try {
+    const rawToken = asNonEmptyString(req.params?.token);
+    if (!rawToken) {
+      return res.status(400).json({ message: "Invalid or expired token" });
+    }
+
     const resetPasswordToken = crypto
       .createHash("sha256")
-      .update(req.params.token)
+      .update(rawToken)
       .digest("hex");
 
     const user = await User.findOne({
       resetPasswordToken,
       resetPasswordExpire: { $gt: Date.now() },
-    }).select("+password"); // ✅ include password for comparison
+      isActive: { $ne: false },
+    }).select("+password");
 
     if (!user) {
       return res.status(400).json({ message: "Invalid or expired token" });
     }
 
-    const { password, confirmPassword } = req.body;
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const confirmPassword =
+      typeof req.body?.confirmPassword === "string" ? req.body.confirmPassword : "";
 
-    // ✅ Check confirm password
     if (password !== confirmPassword) {
       return res.status(400).json({ message: "Passwords do not match" });
     }
 
-    // ✅ Password validation
     const passwordRegex = /^(?=.*[A-Za-z])(?=.*\d).{6,}$/;
     if (!passwordRegex.test(password)) {
       return res.status(400).json({
-        message: "Password must be at least 6 characters and contain at least one letter and one number",
+        message:
+          "Password must be at least 6 characters and contain at least one letter and one number",
       });
     }
 
-    // ✅ Prevent reusing old password
     const isSamePassword = await user.comparePassword(password);
     if (isSamePassword) {
       return res
@@ -163,7 +216,6 @@ export const resetPassword = async (req, res) => {
         .json({ message: "New password cannot be the same as the old password" });
     }
 
-    // ✅ Save new password
     user.password = password;
     user.resetPasswordToken = undefined;
     user.resetPasswordExpire = undefined;
@@ -171,7 +223,7 @@ export const resetPassword = async (req, res) => {
 
     res.json({ message: "Password reset successful" });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Reset Password Error");
   }
 };
 
@@ -179,245 +231,289 @@ export const resetPassword = async (req, res) => {
 export const getUserById = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
 
-    const user = await User.findById(id).select("-password");
+    const user = await User.findOne({ _id: id, isActive: { $ne: false } }).select("-password");
     if (!user) return res.status(404).json({ message: "User not found" });
 
     res.json({ success: true, data: user });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Get User Error");
   }
 };
 
-// ---------------- Get All Users (already exists but explicitly) ----------------
-
-
-
-// ---------------- Get All Users ----------------
-// Get All Users with Pagination & Search
-
+// ---------------- Get All Users with Pagination, Search & Optional Order Stats ----------------
 export const getAllUsers = async (req, res) => {
   try {
-    let { search, role, status, page, limit } = req.query;
-    const query = {};
+    const { search, role, status, includeStats } = req.query;
+    const query = { isActive: { $ne: false } };
 
-    // Filter by status if provided
-    if (status && ["Active", "Inactive"].includes(status)) {
+    if (typeof status === "string" && ["Active", "Inactive"].includes(status)) {
       query.status = status;
     }
 
-    // Filter by role if provided
-    if (role) query.role = role;
+    if (typeof role === "string" && ["user", "admin", "super admin"].includes(role.toLowerCase())) {
+      query.role = role.toLowerCase();
+    }
 
-    // Search by name, email, phone, role
-    if (search) {
+    if (typeof search === "string" && search.trim()) {
+      const regex = { $regex: escapeRegex(search.trim()), $options: "i" };
       query.$or = [
-        { firstName: { $regex: search, $options: "i" } },
-        { lastName: { $regex: search, $options: "i" } },
-        { email: { $regex: search, $options: "i" } },
-        { phone: { $regex: search, $options: "i" } },
-        { role: { $regex: search, $options: "i" } },
+        { firstName: regex },
+        { lastName: regex },
+        { email: regex },
+        { phone: regex },
       ];
     }
 
-    let usersQuery = User.find(query).select("-password");
+    const { page, limit, skip } = parsePagination(req.query, {
+      defaultLimit: 100,
+      maxLimit: 500,
+    });
 
-    let currentPage = 1;
-    let perPage = 0;
+    const [users, total] = await Promise.all([
+      User.find(query).select("-password").sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      User.countDocuments(query),
+    ]);
 
-    // Apply pagination only if limit is provided
-    if (limit) {
-      currentPage = parseInt(page) || 1;
-      perPage = parseInt(limit);
-      const skip = (currentPage - 1) * perPage;
-      usersQuery = usersQuery.skip(skip).limit(perPage);
+    let enrichedUsers = users;
+    if (String(includeStats).toLowerCase() === "true" && users.length > 0) {
+      const userIds = users.map((u) => u._id);
+      const statsRows = await Order.aggregate([
+        {
+          $match: {
+            user: { $in: userIds },
+            status: { $nin: ["cancelled", "expired"] },
+          },
+        },
+        {
+          $group: {
+            _id: "$user",
+            totalOrders: { $sum: 1 },
+            totalSpent: { $sum: { $ifNull: ["$total_amount", 0] } },
+          },
+        },
+      ]);
+      const statsMap = new Map(
+        statsRows.map((row) => [
+          String(row._id),
+          {
+            totalOrders: row.totalOrders || 0,
+            totalSpent: row.totalSpent || 0,
+          },
+        ])
+      );
+      enrichedUsers = users.map((u) => {
+        const stats = statsMap.get(String(u._id)) || { totalOrders: 0, totalSpent: 0 };
+        return { ...u, ...stats };
+      });
     }
 
-    const users = await usersQuery;
-    const total = await User.countDocuments(query);
-
-    if (!users.length) {
-      return res.status(404).json({ success: false, message: "No users found" });
-    }
+    const totalPages = Math.max(1, Math.ceil(total / limit));
 
     res.json({
       success: true,
-      page: limit ? currentPage : 1,
-      limit: limit ? perPage : total,
+      page,
+      limit,
       totalUsers: total,
-      totalPages: limit ? Math.ceil(total / perPage) : 1,
-      users,
+      totalPages,
+      pagination: { page, limit, total, totalPages },
+      users: enrichedUsers,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Get All Users Error");
   }
 };
-
-// ---------------- Update User ----------------
-
-
-
-// ---------------- Admin Only ----------------
-
-
 
 // Get own profile
 export const getUserProfile = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select("-password");
+    const user = await User.findOne({ _id: req.user.id, isActive: { $ne: false } }).select("-password");
     if (!user) return res.status(404).json({ message: "User not found" });
     res.json({ success: true, data: user });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Get Profile Error");
   }
 };
 
-
-// Update user by id (normal or admin)
+// Update user by id (self or admin/super admin)
 export const updateUserProfile = async (req, res) => {
   try {
-    const { firstName, lastName, phone, email, profileImage } = req.body;
     const userId = req.params.id;
+    if (!isValidObjectId(userId)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
 
-    // If normal user, ensure they can only update their own profile
-    if (req.user.role === "user" && req.user.id !== userId) {
+    const callerRole = (req.user.role || "").toLowerCase();
+    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+
+    if (!isAdmin && req.user.id !== userId) {
       return res.status(403).json({ message: "You are not allowed to update this user" });
     }
 
-    const user = await User.findById(userId);
+    const user = await User.findOne({ _id: userId, isActive: { $ne: false } });
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    // Check duplicate email/phone
-    if (email) {
+    // Prevent regular admin from modifying privileged User records if any exist
+    if (callerRole === "admin" && user.role !== "user" && req.user.id !== userId) {
+      return res.status(403).json({ message: "Insufficient privileges to update this user" });
+    }
+
+    const firstName = asNonEmptyString(req.body?.firstName);
+    const lastName = asNonEmptyString(req.body?.lastName);
+    const phone = asNonEmptyString(req.body?.phone);
+    const emailRaw = asNonEmptyString(req.body?.email);
+    const profileImage =
+      typeof req.body?.profileImage === "string" ? req.body.profileImage.trim() : undefined;
+
+    if (emailRaw) {
+      const email = emailRaw.toLowerCase();
+      if (!/^\S+@\S+\.\S+$/.test(email)) {
+        return res.status(400).json({ message: "Invalid email format" });
+      }
       const existingEmail = await User.findOne({ email, _id: { $ne: userId } });
       if (existingEmail) return res.status(400).json({ message: "Email already in use" });
+      user.email = email;
     }
+
     if (phone) {
+      if (!/^[0-9]{10}$/.test(phone)) {
+        return res.status(400).json({ message: "Phone number must be 10 digits" });
+      }
       const existingPhone = await User.findOne({ phone, _id: { $ne: userId } });
       if (existingPhone) return res.status(400).json({ message: "Phone already in use" });
+      user.phone = phone;
     }
 
-    user.firstName = firstName || user.firstName;
-    user.lastName = lastName || user.lastName;
-    user.email = email || user.email;
-    user.phone = phone || user.phone;
-    user.profileImage = profileImage || user.profileImage;
+    if (firstName) user.firstName = firstName;
+    if (lastName) user.lastName = lastName;
+    if (profileImage !== undefined && profileImage !== "") user.profileImage = profileImage;
+
+    // Only admins/super admins can toggle status
+    if (isAdmin && ["Active", "Inactive"].includes(req.body?.status)) {
+      user.status = req.body.status;
+    }
 
     await user.save();
-    res.json({ message: "User updated successfully", user });
+    const safeUser = user.toObject();
+    delete safeUser.password;
+    delete safeUser.resetPasswordToken;
+    delete safeUser.resetPasswordExpire;
+
+    res.json({ message: "User updated successfully", user: safeUser });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Update User Error");
   }
 };
 
-// ---------------- Hard Delete User (Only Super Admin or Same User) ----------------
+// ---------------- Soft Delete User (Only Super Admin or Same User) ----------------
 export const deleteUserProfile = async (req, res) => {
   try {
-    const userIdToDelete = req.params.id;        // ID of the account to delete
-    const loggedInUserId = req.user.id;          // Logged in user ID
-    const loggedInUserRole = req.user.role;      // Logged in user role
+    const userIdToDelete = req.params.id;
+    if (!isValidObjectId(userIdToDelete)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
 
-    // 🔐 Permission Check
+    const loggedInUserId = req.user.id;
+    const loggedInUserRole = (req.user.role || "").toLowerCase();
+
     if (loggedInUserRole !== "super admin" && loggedInUserId !== userIdToDelete) {
       return res.status(403).json({
-        message: "Access denied: Only Super Admin or the same user can delete this account"
+        message: "Access denied: Only Super Admin or the same user can delete this account",
       });
     }
 
-    // 🔎 Check User Exists
-    const user = await User.findById(userIdToDelete);
+    const user = await User.findOne({ _id: userIdToDelete, isActive: { $ne: false } });
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    // 📌 Store previous status
     const previousStatus = user.status || "Active";
 
-    // 🗑 Hard Delete User
-    await User.findByIdAndDelete(userIdToDelete);
-
-    // Clean up profile image from Bunny Storage
-    if (user.profileImagePublicId) {
-      await deleteFromBunny(user.profileImagePublicId);
-    } else if (user.profileImage) {
-      await deleteFromBunny(user.profileImage);
-    }
+    user.isActive = false;
+    user.status = "Inactive";
+    user.deletedAt = new Date();
+    user.deletedBy = loggedInUserId;
+    await user.save();
 
     res.json({
       success: true,
-      message: "User account deleted permanently",
-      deletedUserStatus: previousStatus  // << Return status
+      message: "User account deactivated",
+      deletedUserStatus: previousStatus,
     });
-
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Delete User Error");
   }
 };
-
-
-
-
-
 
 // ---------------- Upload Profile Image ----------------
 export const uploadProfileImage = async (req, res) => {
   try {
-    const file = req.file || (req.files && req.files[0]);
+    const files = extractUploadedFiles(req);
+    const file = files[0];
     if (!file) return res.status(400).json({ message: "No file uploaded" });
 
-    const user = await User.findById(req.user.id);
+    const user = await User.findOne({ _id: req.user.id, isActive: { $ne: false } });
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    // Delete old image from Bunny Storage if exists
     if (user.profileImagePublicId) {
       await deleteFromBunny(user.profileImagePublicId);
     } else if (user.profileImage) {
       await deleteFromBunny(user.profileImage);
     }
 
-    // Bunny storage engine provides CDN URL in file.path and relative path in file.filename
     user.profileImage = file.path;
     user.profileImagePublicId = file.filename;
     await user.save();
 
     res.json({ message: "Profile image uploaded successfully", profileImage: user.profileImage });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Upload Profile Image Error");
   }
 };
+
 export const getProfileImage = async (req, res) => {
   try {
-    const user = await User.findById(req.params.id);
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
+    const callerRole = (req.user.role || "").toLowerCase();
+    if (!["admin", "super admin"].includes(callerRole) && req.user.id !== req.params.id) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    const user = await User.findOne({ _id: req.params.id, isActive: { $ne: false } }).select("profileImage");
     if (!user || !user.profileImage) {
       return res.status(404).json({ message: "Profile image not found" });
     }
 
     res.json({ profileImage: user.profileImage });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Get Profile Image Error");
   }
 };
+
 export const deleteProfileImage = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
+    const user = await User.findOne({ _id: req.user.id, isActive: { $ne: false } });
     if (!user) return res.status(404).json({ message: "User not found" });
 
     if (!user.profileImagePublicId && !user.profileImage) {
       return res.status(400).json({ message: "No profile image to delete" });
     }
 
-    // Delete from Bunny Storage
     if (user.profileImagePublicId) {
       await deleteFromBunny(user.profileImagePublicId);
     } else if (user.profileImage) {
       await deleteFromBunny(user.profileImage);
     }
 
-    // Clear user fields
     user.profileImage = "";
     user.profileImagePublicId = "";
     await user.save();
 
     res.json({ message: "Profile image deleted successfully" });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    return handleControllerError(res, err, "Delete Profile Image Error");
   }
 };

@@ -30,8 +30,23 @@ const categorySchema = new mongoose.Schema(
       },
       default: "active",
     },
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
   },
   { timestamps: true }
 );
+
+categorySchema.index({ status: 1, isActive: 1, createdAt: -1 });
+categorySchema.index({ name: 1 });
 
 export default mongoose.model("Category", categorySchema);

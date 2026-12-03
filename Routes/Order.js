@@ -1,49 +1,104 @@
 import express from "express";
 import {
-  createOrder, getOrderById, updateOrder, deleteOrder, getAllOrders,
-  confirmOrderPayment, refundOrderPayment, updateShipment
+  checkoutOrder,
+  createOrder,
+  getOrderById,
+  updateOrder,
+  cancelOrder,
+  deleteOrder,
+  getAllOrders,
+  confirmOrderPayment,
+  refundOrderPayment,
+  updateShipment,
+  updateReturnStatus,
+  triggerReleaseExpiredReservations,
 } from "../Controller/Order.js";
 import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { paymentLimiter } from "../Middleware/rateLimiter.js";
+import { isValidObjectId } from "../Utils/validation.js";
 
 const router = express.Router();
 
-// 🆕 Create Order
-router.post("/create", Auth, createOrder);
+// Authoritative customer checkout (single-step server-side pricing, stock & coupon reservation)
+router.post("/checkout", Auth, paymentLimiter, checkoutOrder);
 
-// 📌 Get all (Admin can see all, User only their own)
+// Create Order (routes customer payloads with `items` through authoritative checkoutOrder; rejects OrderItem tampering)
+router.post("/create", Auth, paymentLimiter, createOrder);
+
+// Get all (Admin sees all, User sees only their own)
 router.get("/all", Auth, getAllOrders);
 
-// 📌 Get by ID
+// Get by ID (Owner or Admin)
 router.get("/byId/:id", Auth, getOrderById);
 
-// ✏ Update Order by ID
-router.put("/update/:id", Auth, updateOrder);
+// Update Order by ID (Admin Only)
+router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), updateOrder);
 
-// ❌ Delete Order by ID
+// Cancel Order safely (Owner for unpaid / pre-shipment, Admin with automatic refund for paid orders)
+router.post("/cancel/:id", Auth, paymentLimiter, cancelOrder);
+
+// Delete/Cancel Order by ID (Owner for unpaid pending orders, or Admin)
 router.delete("/delete/:id", Auth, deleteOrder);
 
-// 💳 Confirm Payment + Invoice Email
-router.post("/confirm/:id", Auth, async (req, res) => {
-  const result = await confirmOrderPayment(req.params.id);
-  if (result.success) return res.json(result);
-  res.status(500).json(result);
-});
+// Physical return & QC lifecycle (Admin Only)
+router.put(
+  "/return-status/:id",
+  Auth,
+  authorizeRoles("admin", "super admin"),
+  updateReturnStatus
+);
 
-// 💵 Refund Payment + Email
-router.post("/refund/:id", Auth, async (req, res) => {
-  const { amount } = req.body;
-  const result = await refundOrderPayment(req.params.id, amount);
-  if (result.success) return res.json(result);
-  res.status(500).json(result);
-});
+// Trigger reservation expiry sweep manually (Admin Only)
+router.post(
+  "/release-expired",
+  Auth,
+  authorizeRoles("admin", "super admin"),
+  triggerReleaseExpiredReservations
+);
 
-// 🚚 Update Shipment (Admin Only)
+// Confirm Payment + Async Invoice Email (Admin Only)
+router.post(
+  "/confirm/:id",
+  Auth,
+  authorizeRoles("admin", "super admin"),
+  async (req, res) => {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid order ID" });
+    }
+    const result = await confirmOrderPayment(req.params.id, {
+      changedBy: req.user._id,
+    });
+    if (result.success) return res.json(result);
+    return res.status(result.statusCode || 500).json(result);
+  }
+);
+
+// Refund Payment (supports partial & full refund) + Email (Admin Only)
+router.post(
+  "/refund/:id",
+  Auth,
+  authorizeRoles("admin", "super admin"),
+  paymentLimiter,
+  async (req, res) => {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid order ID" });
+    }
+    const { amount, reason } = req.body || {};
+    const result = await refundOrderPayment(req.params.id, amount, {
+      changedBy: req.user._id,
+      reason,
+    });
+    if (result.success) return res.json(result);
+    return res.status(result.statusCode || 500).json(result);
+  }
+);
+
+// Update Shipment (Admin Only)
 router.put(
   "/shipment/:id",
   Auth,
   authorizeRoles("admin", "super admin"),
   updateShipment
 );
-
 
 export default router;

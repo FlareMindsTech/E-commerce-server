@@ -1,5 +1,6 @@
 import Carousel from "../Models/Carousel.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
+import { asNonEmptyString, extractUploadedFiles, handleControllerError } from "../Utils/validation.js";
 
 /**
  * ✅ Upload Carousel Images (Admin only)
@@ -8,7 +9,7 @@ import { deleteFromBunny } from "../Utils/bunny.js";
  */
 export const uploadCarouselImages = async (req, res) => {
   try {
-    const files = req.files && req.files.length > 0 ? req.files : (req.file ? [req.file] : []);
+    const files = extractUploadedFiles(req);
     if (files.length === 0) {
       return res.status(400).json({ message: "No images uploaded" });
     }
@@ -31,7 +32,7 @@ export const uploadCarouselImages = async (req, res) => {
       data: carousel,
     });
   } catch (error) {
-    return res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Upload Carousel Error");
   }
 };
 
@@ -46,7 +47,7 @@ export const getCarouselImages = async (req, res) => {
     }
     res.status(200).json({ data: carousel.images });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Get Carousel Error");
   }
 };
 
@@ -57,7 +58,7 @@ export const getCarouselImages = async (req, res) => {
  */
 export const deleteCarouselImage = async (req, res) => {
   try {
-    const { imageUrl } = req.body;
+    const imageUrl = asNonEmptyString(req.body?.imageUrl);
     if (!imageUrl) {
       return res.status(400).json({ message: "Image URL is required" });
     }
@@ -76,6 +77,6 @@ export const deleteCarouselImage = async (req, res) => {
 
     res.status(200).json({ message: "Image deleted successfully", data: carousel });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Delete Carousel Error");
   }
 };

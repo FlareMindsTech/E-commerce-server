@@ -1,53 +1,96 @@
 import mongoose from "mongoose";
 import crypto from "crypto";
 
+const refundRecordSchema = new mongoose.Schema(
+  {
+    refundId: { type: String, trim: true },
+    amount: { type: Number, required: true, min: 0 },
+    reason: { type: String, trim: true },
+    createdBy: { type: mongoose.Schema.Types.ObjectId },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const paymentSchema = new mongoose.Schema(
   {
     order: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Order",
-      required: true
+      required: true,
     },
     amount: {
       type: Number,
       required: true,
-      min: 0 // store in paise
+      min: 0, // stored in rupees (INR)
     },
     currency: {
       type: String,
       default: "INR",
-      uppercase: true
+      uppercase: true,
     },
     method: {
       type: String,
       enum: ["UPI", "Card", "Wallet", "NetBanking", "Cash"],
-      default: "UPI"
+      default: "UPI",
     },
     status: {
       type: String,
-      enum: ["created", "paid", "failed", "refunded"],
-      default: "created"
+      enum: [
+        "created",
+        "authorized",
+        "paid",
+        "failed",
+        "partially_refunded",
+        "refunded",
+        "cancelled",
+      ],
+      default: "created",
     },
-    // Razorpay-specific fields
     razorpayOrderId: String,
     razorpayPaymentId: String,
     razorpaySignature: String,
-    notes: mongoose.Schema.Types.Mixed
+    capturedAt: { type: Date, default: null },
+    refundedAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    refundId: String,
+    refunds: {
+      type: [refundRecordSchema],
+      default: [],
+    },
+    processedWebhookEvents: {
+      type: [String],
+      default: [],
+    },
+    notes: mongoose.Schema.Types.Mixed,
   },
   { timestamps: true, versionKey: false }
 );
 
-// Verify Razorpay signature
-paymentSchema.methods.verifyRazorpaySignature = function(
+paymentSchema.methods.verifyRazorpaySignature = function (
   razorpayOrderId,
   razorpayPaymentId,
   razorpaySignature,
   keySecret
 ) {
+  if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature || !keySecret) {
+    return false;
+  }
   const hmac = crypto.createHmac("sha256", keySecret);
   hmac.update(`${razorpayOrderId}|${razorpayPaymentId}`);
   const generatedSignature = hmac.digest("hex");
-  return generatedSignature === razorpaySignature;
+  const expectedBuf = Buffer.from(generatedSignature, "utf8");
+  const actualBuf = Buffer.from(String(razorpaySignature), "utf8");
+  if (expectedBuf.length !== actualBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, actualBuf);
 };
+
+paymentSchema.index({ order: 1 });
+paymentSchema.index({ razorpayOrderId: 1 });
+paymentSchema.index({ razorpayPaymentId: 1 });
+paymentSchema.index({ status: 1, createdAt: -1 });
 
 export default mongoose.model("Payment", paymentSchema);

@@ -46,5 +46,7 @@ const addressSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+addressSchema.index({ user_id: 1, is_default: -1 });
+
 // ✅ Use default export so you can import it directly
 export default mongoose.model("Address", addressSchema);

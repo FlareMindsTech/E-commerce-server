@@ -11,31 +11,38 @@ import {
   deleteUserProfile,
   uploadProfileImage,
   getProfileImage,
-  deleteProfileImage
+  deleteProfileImage,
 } from "../Controller/User.js";
 
 import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { authLimiter } from "../Middleware/rateLimiter.js";
 import { upload } from "../Utils/cloud.js";
 
 const router = express.Router();
 
-// ---------- Public Routes ----------
-router.post("/register", registerUser);
-router.post("/login", loginUser);
-router.post("/forgot-password", forgotPassword);
-router.post("/reset-password/:token", resetPassword);
+// ---------- Public Routes (Rate Limited) ----------
+router.post("/register", authLimiter, registerUser);
+router.post("/login", authLimiter, loginUser);
+router.post("/forgot-password", authLimiter, forgotPassword);
+router.post("/reset-password/:token", authLimiter, resetPassword);
 
 // ---------- Admin Routes ----------
 router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllUsers);
 router.get("/byId/:id", Auth, authorizeRoles("admin", "super admin"), getUserById);
 
-router.get("/me", Auth, getUserProfile); // view own profile
-router.put("/update/:id", Auth, updateUserProfile); // update user info (name, phone, email, etc.)
-router.delete("/delete/:id", Auth, deleteUserProfile); // delete user profile
+router.get("/me", Auth, getUserProfile);
+router.put("/update/:id", Auth, updateUserProfile);
+router.delete("/delete/:id", Auth, deleteUserProfile);
+
+const profileUploadFields = upload.fields([
+  { name: "profileImage", maxCount: 1 },
+  { name: "file", maxCount: 1 },
+  { name: "image", maxCount: 1 },
+]);
 
 // ---------- Profile Image Routes ----------
-router.post("/upload-profile", Auth, upload.any(), uploadProfileImage); // upload image
-router.get("/profile-image/:id", getProfileImage); // get image URL by userId
-router.delete("/delete-profile-image", Auth, deleteProfileImage); // delete profile image
+router.post("/upload-profile", Auth, profileUploadFields, uploadProfileImage);
+router.get("/profile-image/:id", Auth, getProfileImage);
+router.delete("/delete-profile-image", Auth, deleteProfileImage);
 
 export default router;

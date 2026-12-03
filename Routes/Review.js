@@ -1,15 +1,24 @@
 import express from "express";
-import { createReview, getReviewsByVariant, deleteReview } from "../Controller/Review.js";
+import {
+  createReview,
+  getAllReviews,
+  getReviewsByVariant,
+  deleteReview,
+} from "../Controller/Review.js";
+import { Auth, authorizeRoles } from "../Middleware/Auth.js";
 
 const router = express.Router();
 
-// POST → Add review
-router.post("/create", createReview);
+// POST -> Add review (Authenticated users with delivered purchase only)
+router.post("/create", Auth, createReview);
 
-// GET → Get reviews for a product variant
+// GET -> Admin paginated review list
+router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllReviews);
+
+// GET -> Get reviews for a product
 router.get("/product/:id", getReviewsByVariant);
 
-// DELETE → Delete review by ID
-router.delete("/delete/:id", deleteReview);
+// DELETE -> Delete review by ID (Owner or Admin)
+router.delete("/delete/:id", Auth, deleteReview);
 
 export default router;

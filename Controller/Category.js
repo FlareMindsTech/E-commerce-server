@@ -1,120 +1,154 @@
 import Category from "../Models/Category.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
+import {
+  isValidObjectId,
+  asNonEmptyString,
+  escapeRegex,
+  parsePagination,
+  extractUploadedFiles,
+  handleControllerError,
+} from "../Utils/validation.js";
 
 // ---------------- Create Category ----------------
 export const createCategory = async (req, res) => {
   try {
-    const { name, description, status } = req.body;
+    const { description, status } = req.body || {};
+    const name = asNonEmptyString(req.body?.name);
 
-    if (!name || name.trim() === "") {
-      return res.status(400).json({ message: "Category name is required" });
+    if (!name) {
+      return res.status(400).json({ success: false, message: "Category name is required" });
     }
 
     const existingCategory = await Category.findOne({
-      name: { $regex: `^${name.trim()}$`, $options: "i" }
+      name: { $regex: `^${escapeRegex(name)}$`, $options: "i" },
+      isActive: { $ne: false },
     });
 
     if (existingCategory) {
-      return res.status(400).json({ message: "Category already exists" });
+      return res.status(400).json({ success: false, message: "Category already exists" });
     }
 
-    const file = req.file || (req.files && req.files[0]);
-    const image = file ? file.path : (req.body.image || "");
+    const files = extractUploadedFiles(req);
+    const file = files[0];
+    const image = file ? file.path : req.body?.image || "";
     const imagePublicId = file ? file.filename : "";
 
     const category = await Category.create({
-      name: name.trim(),
+      name,
       description,
-      status,
+      status: ["active", "inactive"].includes(status) ? status : "active",
       image,
-      imagePublicId
+      imagePublicId,
+      isActive: true,
     });
-    res.status(201).json({ message: "Category created", category });
+    res.status(201).json({ success: true, message: "Category created", category });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Create Category Error");
   }
 };
 
 // ---------------- Get All Categories with Search & Pagination ----------------
 export const getAllCategories = async (req, res) => {
   try {
-    let { page, limit, search = "", sortBy = "createdAt", order = "desc" } = req.query;
+    const { search = "", sortBy = "createdAt", order = "desc" } = req.query;
+    const query = { isActive: { $ne: false } };
 
-    const query = {};
-
-    // Only active categories for users
-    if (req.user && req.user.role && req.user.role.toLowerCase() === "user") {
+    const callerRole = (req.user?.role || "").toLowerCase();
+    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    if (!isAdmin) {
       query.status = "active";
     }
 
-    // Search by name or description
-    if (search) {
-      const regex = { $regex: search, $options: "i" };
+    if (typeof search === "string" && search.trim()) {
+      const regex = { $regex: escapeRegex(search.trim()), $options: "i" };
       query.$or = [{ name: regex }, { description: regex }];
     }
 
-    const total = await Category.countDocuments(query);
+    const allowedSortFields = ["createdAt", "name", "updatedAt"];
+    const safeSortBy = allowedSortFields.includes(sortBy) ? sortBy : "createdAt";
+    const sortDir = String(order).toLowerCase() === "asc" ? 1 : -1;
 
-    let categoriesQuery = Category.find(query).sort({ [sortBy]: order === "desc" ? -1 : 1 });
+    const { page, limit, skip } = parsePagination(req.query, {
+      defaultLimit: 100,
+      maxLimit: 500,
+    });
 
-    // Apply pagination only if limit is provided
-    if (limit) {
-      page = Number(page) || 1;
-      limit = Number(limit);
-      const skip = (page - 1) * limit;
-      categoriesQuery = categoriesQuery.skip(skip).limit(limit);
-    }
+    const [total, categories] = await Promise.all([
+      Category.countDocuments(query),
+      Category.find(query)
+        .sort({ [safeSortBy]: sortDir })
+        .skip(skip)
+        .limit(limit),
+    ]);
 
-    const categories = await categoriesQuery;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
 
     res.json({
       success: true,
       total,
-      page: page ? Number(page) : 1,
-      pages: limit ? Math.ceil(total / limit) : 1,
-      categories
+      page,
+      limit,
+      pages: totalPages,
+      pagination: { page, limit, total, totalPages },
+      categories,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Get All Categories Error");
   }
 };
-
 
 // ---------------- Get Category By Id ----------------
 export const getCategoryById = async (req, res) => {
   try {
-    const category = await Category.findById(req.params.id);
-    if (!category) return res.status(404).json({ message: "Category not found" });
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid category ID" });
+    }
 
-    if (req.user.role.toLowerCase() === "user" && category.status !== "active") {
-      return res.status(403).json({ message: "Access denied: category is inactive" });
+    const category = await Category.findOne({ _id: req.params.id, isActive: { $ne: false } });
+    if (!category) return res.status(404).json({ success: false, message: "Category not found" });
+
+    const callerRole = (req.user?.role || "").toLowerCase();
+    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    if (!isAdmin && category.status !== "active") {
+      return res.status(403).json({ success: false, message: "Access denied: category is inactive" });
     }
 
     res.json({ success: true, category });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Get Category Error");
   }
 };
 
 // ---------------- Update Category ----------------
 export const updateCategory = async (req, res) => {
   try {
-    const { name, description, status } = req.body;
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid category ID" });
+    }
+
+    const { description, status } = req.body || {};
+    const name = asNonEmptyString(req.body?.name);
 
     if (name) {
       const duplicate = await Category.findOne({
         _id: { $ne: req.params.id },
-        name: { $regex: `^${name.trim()}$`, $options: "i" }
+        name: { $regex: `^${escapeRegex(name)}$`, $options: "i" },
+        isActive: { $ne: false },
       });
-      if (duplicate) return res.status(400).json({ message: "Category with this name already exists" });
+      if (duplicate) {
+        return res.status(400).json({ success: false, message: "Category with this name already exists" });
+      }
     }
 
-    const updateData = { description, status };
-    if (name) updateData.name = name.trim();
+    const updateData = {};
+    if (description !== undefined) updateData.description = description;
+    if (status && ["active", "inactive"].includes(status)) updateData.status = status;
+    if (name) updateData.name = name;
 
-    const file = req.file || (req.files && req.files[0]);
+    const files = extractUploadedFiles(req);
+    const file = files[0];
     if (file) {
-      const existing = await Category.findById(req.params.id);
+      const existing = await Category.findOne({ _id: req.params.id, isActive: { $ne: false } });
       if (existing?.imagePublicId) {
         await deleteFromBunny(existing.imagePublicId);
       } else if (existing?.image) {
@@ -122,36 +156,51 @@ export const updateCategory = async (req, res) => {
       }
       updateData.image = file.path;
       updateData.imagePublicId = file.filename;
+    } else if (req.body?.removeImage === true || req.body?.removeImage === "true") {
+      const existing = await Category.findOne({ _id: req.params.id, isActive: { $ne: false } });
+      if (existing?.imagePublicId) {
+        await deleteFromBunny(existing.imagePublicId);
+      } else if (existing?.image) {
+        await deleteFromBunny(existing.image);
+      }
+      updateData.image = "";
+      updateData.imagePublicId = "";
     }
 
-    const category = await Category.findByIdAndUpdate(
-      req.params.id,
+    const category = await Category.findOneAndUpdate(
+      { _id: req.params.id, isActive: { $ne: false } },
       updateData,
       { new: true, runValidators: true }
     );
 
-    if (!category) return res.status(404).json({ message: "Category not found" });
-    res.json({ message: "Category updated", category });
+    if (!category) return res.status(404).json({ success: false, message: "Category not found" });
+    res.json({ success: true, message: "Category updated", category });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Update Category Error");
   }
 };
 
-// ---------------- Delete Category ----------------
+// ---------------- Soft Delete Category ----------------
 export const deleteCategory = async (req, res) => {
   try {
-    const category = await Category.findByIdAndDelete(req.params.id);
-    if (!category) return res.status(404).json({ message: "Category not found" });
-
-    // Clean up category image from Bunny Storage
-    if (category.imagePublicId) {
-      await deleteFromBunny(category.imagePublicId);
-    } else if (category.image) {
-      await deleteFromBunny(category.image);
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid category ID" });
     }
 
-    res.json({ message: "Category deleted" });
+    const category = await Category.findOneAndUpdate(
+      { _id: req.params.id, isActive: { $ne: false } },
+      {
+        isActive: false,
+        status: "inactive",
+        deletedAt: new Date(),
+        deletedBy: req.user?.id || null,
+      },
+      { new: true }
+    );
+    if (!category) return res.status(404).json({ success: false, message: "Category not found" });
+
+    res.json({ success: true, message: "Category deleted", category });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return handleControllerError(res, error, "Delete Category Error");
   }
 };

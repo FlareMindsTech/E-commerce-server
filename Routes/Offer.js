@@ -5,18 +5,18 @@ import {
   getOfferById,
   updateOffer,
   deleteOffer,
-  validateOffer
+  validateOffer,
 } from "../Controller/Offer.js";
-
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, optionalAuth } from "../Middleware/Auth.js";
+import { paymentLimiter } from "../Middleware/rateLimiter.js";
 
 const router = express.Router();
 
-router.post("/create", Auth, authorizeRoles("admin", "super admin"), createOffer);       // Create Offer
-router.post("/validate", validateOffer); // ✅ Validate Offer
-router.get("/all", getAllOffers);       // Get all Offers
-router.get("/Id/:id", getOfferById);    // Get one Offer
-router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), updateOffer);     // Update Offer
-router.delete("/delete/:id", Auth, authorizeRoles("admin", "super admin"), deleteOffer);  // Delete Offer
+router.post("/create", Auth, authorizeRoles("admin", "super admin"), createOffer);
+router.post("/validate", paymentLimiter, validateOffer);
+router.get("/all", optionalAuth, getAllOffers);
+router.get("/Id/:id", Auth, authorizeRoles("admin", "super admin"), getOfferById);
+router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), updateOffer);
+router.delete("/delete/:id", Auth, authorizeRoles("admin", "super admin"), deleteOffer);
 
 export default router;

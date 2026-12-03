@@ -1,62 +1,163 @@
 import mongoose from "mongoose";
 
+const statusHistoryEntrySchema = new mongoose.Schema(
+  {
+    status: { type: String },
+    shipmentStatus: { type: String },
+    note: { type: String, trim: true },
+    changedBy: { type: mongoose.Schema.Types.ObjectId },
+    timestamp: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const returnHistoryEntrySchema = new mongoose.Schema(
+  {
+    returnStatus: { type: String },
+    note: { type: String, trim: true },
+    changedBy: { type: mongoose.Schema.Types.ObjectId },
+    timestamp: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const shippingAddressSnapshotSchema = new mongoose.Schema(
+  {
+    street: { type: String, trim: true },
+    city: { type: String, trim: true },
+    state: { type: String, trim: true },
+    pincode: { type: String, trim: true },
+    country: { type: String, trim: true },
+    phone: { type: String, trim: true },
+  },
+  { _id: false }
+);
+
 const orderSchema = new mongoose.Schema(
   {
     user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
-      required: true
+      required: true,
     },
     address: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Address",
-      required: true
+      required: true,
     },
+    shippingAddress: shippingAddressSnapshotSchema,
     orderItems: [
       {
         type: mongoose.Schema.Types.ObjectId,
         ref: "OrderItem",
-        required: true
-      }
+        required: true,
+      },
     ],
     status: {
       type: String,
       enum: [
+        "pending_payment",
         "pending",
         "confirmed",
+        "processing",
         "shipped",
         "delivered",
         "cancelled",
+        "partially_refunded",
+        "refunded",
+        "expired",
         "returned",
-        "refunded"
       ],
-      default: "pending"
+      default: "pending_payment",
     },
 
-    // 🚚 Add Shipment Fields
+    // Shipment Fields
     shipmentStatus: {
       type: String,
       enum: ["pending", "packed", "shipped", "out-for-delivery", "delivered"],
-      default: "pending"
+      default: "pending",
     },
-    courierName: { type: String },
-    trackingId: { type: String }, // ⬅️ New tracking ID field
+    courierName: { type: String, trim: true },
+    trackingId: { type: String, trim: true },
     expectedDelivery: { type: Date },
+    shipmentUpdatedAt: { type: Date },
+    deliveredAt: { type: Date },
 
-    shipmentUpdatedAt: { type: Date }, // ⬅️ New field
+    // Return / Physical Inventory Lifecycle
+    returnStatus: {
+      type: String,
+      enum: [
+        "none",
+        "requested",
+        "approved",
+        "pickup_scheduled",
+        "received",
+        "qc_passed",
+        "qc_failed",
+        "restocked",
+      ],
+      default: "none",
+    },
+    returnHistory: {
+      type: [returnHistoryEntrySchema],
+      default: [],
+    },
+
+    // Audit / Status History
+    statusHistory: {
+      type: [statusHistoryEntrySchema],
+      default: [],
+    },
+    statusDates: {
+      type: Map,
+      of: Date,
+      default: {},
+    },
 
     offer: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "Offer"
+      ref: "Offer",
     },
+    couponCode: { type: String, trim: true },
     payment: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: "Payment"
+      ref: "Payment",
     },
-    total_amount: { type: Number, required: true },
-    notes: String
+    subtotal: { type: Number, min: 0 },
+    couponDiscount: { type: Number, default: 0, min: 0 },
+    tax_amount: { type: Number, default: 0, min: 0 },
+    shipping_amount: { type: Number, default: 0, min: 0 },
+    total_amount: { type: Number, required: true, min: 0 },
+    refundedAmount: { type: Number, default: 0, min: 0 },
+
+    // Inventory Reservation Lifecycle
+    stockReserved: { type: Boolean, default: false },
+    reservationExpiresAt: { type: Date, default: null },
+    stockReleasedAt: { type: Date, default: null },
+    paidAt: { type: Date, default: null },
+    cancelledAt: { type: Date, default: null },
+    cancelReason: { type: String, trim: true },
+
+    // Async Invoice Delivery Status
+    invoiceStatus: {
+      type: String,
+      enum: ["pending", "sent", "failed"],
+      default: "pending",
+    },
+    invoiceError: { type: String, default: null },
+    invoiceAttempts: { type: Number, default: 0 },
+    invoiceSentAt: { type: Date, default: null },
+
+    notes: { type: String, trim: true },
   },
   { timestamps: true }
 );
+
+orderSchema.index({ user: 1, createdAt: -1 });
+orderSchema.index({ status: 1, createdAt: -1 });
+orderSchema.index({ status: 1, stockReserved: 1, reservationExpiresAt: 1 });
+orderSchema.index({ createdAt: -1 });
+orderSchema.index({ payment: 1 });
+orderSchema.index({ orderItems: 1 });
 
 export default mongoose.model("Order", orderSchema);

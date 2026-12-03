@@ -3,18 +3,41 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-// 🔒 Validate environment variables
-if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-  console.error(
-    "❌ Razorpay keys missing! Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env"
-  );
-  process.exit(1);
+const keyId = process.env.RAZORPAY_KEY_ID;
+const keySecret = process.env.RAZORPAY_KEY_SECRET;
+
+if (!keyId || !keySecret) {
+  if (process.env.NODE_ENV !== "test") {
+    console.warn(
+      "⚠️ Razorpay keys missing! Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in .env"
+    );
+  }
 }
 
-// ✅ Create Razorpay instance
-const razorpayInstance = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
+export const isRazorpayConfigured = () => Boolean(keyId && keySecret);
+export const isRazorpayTestMode = () =>
+  typeof keyId === "string" && keyId.startsWith("rzp_test_");
+
+const razorpayInstance =
+  keyId && keySecret
+    ? new Razorpay({
+        key_id: keyId,
+        key_secret: keySecret,
+      })
+    : {
+        orders: {
+          create: async () => {
+            throw new Error("Razorpay is not configured");
+          },
+        },
+        payments: {
+          refund: async () => {
+            throw new Error("Razorpay is not configured");
+          },
+          fetch: async () => {
+            throw new Error("Razorpay is not configured");
+          },
+        },
+      };
 
 export default razorpayInstance;
