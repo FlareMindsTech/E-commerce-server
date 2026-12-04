@@ -23,11 +23,15 @@ import paymentRoutes from "./Routes/Payment.js";
 import notificationRoutes from "./Routes/Notification.js";
 import carouselRoutes from "./Routes/Carousel.js";
 import colorRoutes from "./Routes/Color.js";
+import faqRoutes from "./Routes/Faq.js";
 import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
 import { startReservationExpiryWorker } from "./Utils/reservationExpiry.js";
 import { ensureSeededColors } from "./Utils/seedColors.js";
-import { ensureMigratedCarousels } from "./Utils/migrateCarousel.js";
+import {
+  ensureMigratedCarousels,
+  ensureUniqueSortOrderPerCategory,
+} from "./Utils/migrateCarousel.js";
 
 dotenv.config();
 
@@ -109,6 +113,8 @@ app.use(
       "Content-Type",
       "Authorization",
       "token",
+      "Cache-Control",
+      "Pragma",
       "X-Request-Id",
       "x-razorpay-signature",
       "x-razorpay-event-id",
@@ -181,6 +187,7 @@ app.use("/api/payments", paymentRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/carousel", carouselRoutes);
 app.use("/api/colors", colorRoutes);
+app.use("/api/faqs", faqRoutes);
 
 // 404 handler for unknown routes
 app.use((_req, res) => {
@@ -248,8 +255,9 @@ if (isMainModule && process.env.NODE_ENV !== "test") {
       }
       try {
         const migrated = await ensureMigratedCarousels();
-        if (migrated > 0) {
-          logger.info("Migrated legacy carousel documents", { count: migrated });
+        const deduped = await ensureUniqueSortOrderPerCategory();
+        if (migrated > 0 || deduped > 0) {
+          logger.info("Normalized carousel records", { migrated, deduped });
         }
       } catch (migErr) {
         logger.error("Failed to migrate legacy carousels", { error: migErr?.message });

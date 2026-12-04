@@ -110,3 +110,43 @@ export async function ensureMigratedCarousels() {
 
   return migratedCount;
 }
+
+/**
+ * Ensures existing carousel documents do not share duplicate (categoryId, sortOrder)
+ * pairs before/during unique sortOrder enforcement.
+ */
+export async function ensureUniqueSortOrderPerCategory() {
+  if (!Carousel?.collection) return 0;
+
+  const docs = await Carousel.collection
+    .find({})
+    .sort({ sortOrder: 1, createdAt: 1 })
+    .toArray();
+
+  if (!Array.isArray(docs) || docs.length <= 1) return 0;
+
+  const usedByCategory = new Map();
+  let adjusted = 0;
+
+  for (const doc of docs) {
+    const key = doc.categoryId ? String(doc.categoryId) : "global";
+    if (!usedByCategory.has(key)) usedByCategory.set(key, new Set());
+    const used = usedByCategory.get(key);
+
+    let desired = Number.isInteger(Number(doc.sortOrder)) && Number(doc.sortOrder) >= 1
+      ? Number(doc.sortOrder)
+      : 1;
+
+    if (used.has(desired)) {
+      while (used.has(desired)) desired += 1;
+      await Carousel.collection.updateOne(
+        { _id: doc._id },
+        { $set: { sortOrder: desired, updatedAt: new Date() } }
+      );
+      adjusted += 1;
+    }
+    used.add(desired);
+  }
+
+  return adjusted;
+}

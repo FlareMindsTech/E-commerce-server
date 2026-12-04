@@ -72,5 +72,6 @@ const carouselSchema = new mongoose.Schema(
 );
 
 carouselSchema.index({ categoryId: 1, status: 1, sortOrder: 1 });
+carouselSchema.index({ categoryId: 1, sortOrder: 1 }, { unique: true });
 
 export default mongoose.model("Carousel", carouselSchema);

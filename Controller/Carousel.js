@@ -2,7 +2,10 @@ import mongoose from "mongoose";
 import Carousel from "../Models/Carousel.js";
 import Category from "../Models/Category.js";
 import { deleteFromBunny, extractBunnyStoragePath } from "../Utils/bunny.js";
-import { ensureMigratedCarousels } from "../Utils/migrateCarousel.js";
+import {
+  ensureMigratedCarousels,
+  ensureUniqueSortOrderPerCategory,
+} from "../Utils/migrateCarousel.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -20,6 +23,7 @@ const ensureLegacyMigration = async () => {
   hasCheckedMigration = true;
   try {
     await ensureMigratedCarousels();
+    await ensureUniqueSortOrderPerCategory();
   } catch (err) {
     hasCheckedMigration = false;
     throw err;
@@ -132,6 +136,49 @@ const formatCustomerCarousel = (carousel) => {
   };
 };
 
+/**
+ * Combines active carousels in the same placement (ordered by carousel sortOrder asc,
+ * then image sortOrder asc) into a single customer slide deck so all active banners scroll cleanly.
+ */
+const formatCustomerCarouselCollection = (carousels = []) => {
+  if (!Array.isArray(carousels) || carousels.length === 0) return null;
+  const primary = carousels[0];
+  const combinedImages = [];
+
+  for (const c of carousels) {
+    const imgs = sortImagesAscending(c.images || []);
+    for (const img of imgs) {
+      combinedImages.push({
+        _id: img._id,
+        url: img.url,
+        alt: asNonEmptyString(img.alt) || c.title,
+        sortOrder: combinedImages.length + 1,
+      });
+    }
+  }
+
+  if (combinedImages.length === 0) return null;
+
+  return {
+    _id: primary._id,
+    title: primary.title,
+    categoryId: primary.categoryId?._id || primary.categoryId || null,
+    images: combinedImages,
+  };
+};
+
+const checkSortOrderAvailable = async ({ categoryId, sortOrder, excludeId = null }) => {
+  const filter = {
+    categoryId: categoryId || null,
+    sortOrder,
+  };
+  if (excludeId) {
+    filter._id = { $ne: excludeId };
+  }
+  const conflict = await Carousel.findOne(filter).select("_id title sortOrder categoryId").lean();
+  return conflict;
+};
+
 const formatAdminCarousel = (carousel) => {
   if (!carousel) return null;
   const plain = typeof carousel.toObject === "function" ? carousel.toObject() : { ...carousel };
@@ -176,25 +223,29 @@ const buildUploadedImageDocs = (files, alts = [], startOrder = 1) =>
     };
   });
 
+const NO_CACHE_HEADER = "no-store, no-cache, must-revalidate, proxy-revalidate";
+
 /**
- * Public: Get the primary active global/homepage carousel (categoryId = null, lowest sortOrder)
+ * Public: Get active global/homepage carousel slides ordered by carousel sortOrder asc, then image sortOrder asc
  * GET /api/carousel/home
  */
 export const getHomeCarousel = async (_req, res) => {
   try {
     await ensureLegacyMigration();
 
-    const carousel = await Carousel.findOne({
+    res.set("Cache-Control", NO_CACHE_HEADER);
+
+    const carousels = await Carousel.find({
       categoryId: null,
       status: "active",
       "images.0": { $exists: true },
     })
-      .sort({ sortOrder: 1, createdAt: 1 })
+      .sort({ sortOrder: 1, updatedAt: -1, createdAt: -1 })
       .lean();
 
     return res.status(200).json({
       success: true,
-      data: carousel ? formatCustomerCarousel(carousel) : null,
+      data: formatCustomerCarouselCollection(carousels),
     });
   } catch (error) {
     return handleControllerError(res, error, "Get Home Carousel Error");
@@ -202,12 +253,14 @@ export const getHomeCarousel = async (_req, res) => {
 };
 
 /**
- * Public: Get the primary active carousel for a specific category (lowest sortOrder)
+ * Public: Get active carousel slides for a specific category ordered by carousel sortOrder asc, then image sortOrder asc
  * GET /api/carousel/category/:categoryId
  */
 export const getCategoryCarousel = async (req, res) => {
   try {
     await ensureLegacyMigration();
+
+    res.set("Cache-Control", NO_CACHE_HEADER);
 
     const { categoryId } = req.params;
     if (!isValidObjectId(String(categoryId || ""))) {
@@ -226,17 +279,17 @@ export const getCategoryCarousel = async (req, res) => {
       return res.status(200).json({ success: true, data: null });
     }
 
-    const carousel = await Carousel.findOne({
+    const carousels = await Carousel.find({
       categoryId: activeCategory._id,
       status: "active",
       "images.0": { $exists: true },
     })
-      .sort({ sortOrder: 1, createdAt: 1 })
+      .sort({ sortOrder: 1, updatedAt: -1, createdAt: -1 })
       .lean();
 
     return res.status(200).json({
       success: true,
-      data: carousel ? formatCustomerCarousel(carousel) : null,
+      data: formatCustomerCarouselCollection(carousels),
     });
   } catch (error) {
     return handleControllerError(res, error, "Get Category Carousel Error");
@@ -251,19 +304,22 @@ export const getCarouselImages = async (_req, res) => {
   try {
     await ensureLegacyMigration();
 
-    const carousel = await Carousel.findOne({
+    res.set("Cache-Control", NO_CACHE_HEADER);
+
+    const carousels = await Carousel.find({
       categoryId: null,
       status: "active",
       "images.0": { $exists: true },
     })
-      .sort({ sortOrder: 1, createdAt: 1 })
+      .sort({ sortOrder: 1, updatedAt: -1, createdAt: -1 })
       .lean();
 
-    if (!carousel || !Array.isArray(carousel.images) || carousel.images.length === 0) {
+    const combined = formatCustomerCarouselCollection(carousels);
+    if (!combined || !Array.isArray(combined.images) || combined.images.length === 0) {
       return res.status(404).json({ success: false, message: "No images found" });
     }
 
-    const urls = sortImagesAscending(carousel.images).map((img) => img.url);
+    const urls = combined.images.map((img) => img.url);
     return res.status(200).json({ success: true, data: urls });
   } catch (error) {
     return handleControllerError(res, error, "Get Carousel Error");
@@ -379,12 +435,37 @@ export const createCarousel = async (req, res) => {
       status = rawStatus;
     }
 
-    const sortOrder = parsePositiveInteger(req.body?.sortOrder, 1);
+    let sortOrder = parsePositiveInteger(req.body?.sortOrder, null);
     if (Number.isNaN(sortOrder)) {
       await cleanupUploadedFiles(files);
       return res.status(400).json({
         success: false,
         message: "Sort order must be a positive integer",
+      });
+    }
+
+    if (sortOrder === null) {
+      const existingInPlacement = await Carousel.find({ categoryId: catResult.categoryId })
+        .select("sortOrder")
+        .sort({ sortOrder: -1 })
+        .lean();
+      sortOrder =
+        existingInPlacement.length > 0
+          ? (Number(existingInPlacement[0].sortOrder) || 0) + 1
+          : 1;
+    }
+
+    const sortConflict = await checkSortOrderAvailable({
+      categoryId: catResult.categoryId,
+      sortOrder,
+    });
+    if (sortConflict) {
+      await cleanupUploadedFiles(files);
+      const placementLabel = catResult.category?.name || "Homepage";
+      return res.status(409).json({
+        success: false,
+        message: `Order ${sortOrder} is already used in ${placementLabel} ("${sortConflict.title}"). Please choose another order number.`,
+        code: "DUPLICATE_SORT_ORDER",
       });
     }
 
@@ -454,14 +535,22 @@ export const updateCarousel = async (req, res) => {
       carousel.title = cleanTitle;
     }
 
+    let nextCategoryId = carousel.categoryId || null;
+    let nextCategoryName = null;
     if (categoryId !== undefined) {
       const catResult = await resolveAndValidateCategoryId(categoryId);
       if (catResult.error) {
         return res.status(catResult.status).json({ success: false, message: catResult.error });
       }
-      carousel.categoryId = catResult.categoryId;
+      nextCategoryId = catResult.categoryId;
+      nextCategoryName = catResult.category?.name || null;
+      carousel.categoryId = nextCategoryId;
+    } else if (nextCategoryId) {
+      const existingCat = await Category.findById(nextCategoryId).select("name").lean();
+      nextCategoryName = existingCat?.name || null;
     }
 
+    let nextSortOrder = carousel.sortOrder;
     if (sortOrder !== undefined) {
       const parsedOrder = parsePositiveInteger(sortOrder);
       if (Number.isNaN(parsedOrder) || parsedOrder === null) {
@@ -470,7 +559,23 @@ export const updateCarousel = async (req, res) => {
           message: "Sort order must be a positive integer",
         });
       }
+      nextSortOrder = parsedOrder;
       carousel.sortOrder = parsedOrder;
+    }
+
+    if (categoryId !== undefined || sortOrder !== undefined) {
+      const sortConflict = await checkSortOrderAvailable({
+        categoryId: nextCategoryId,
+        sortOrder: nextSortOrder,
+        excludeId: carousel._id,
+      });
+      if (sortConflict) {
+        return res.status(409).json({
+          success: false,
+          message: `Order ${nextSortOrder} is already used in ${nextCategoryName || "Homepage"} ("${sortConflict.title}"). Please choose another order number.`,
+          code: "DUPLICATE_SORT_ORDER",
+        });
+      }
     }
 
     if (status !== undefined) {
@@ -661,7 +766,7 @@ export const reorderCarouselImages = async (req, res) => {
 };
 
 /**
- * Admin: Reorder carousels by updating sortOrder
+ * Admin: Reorder carousels by updating sortOrder safely without per-category duplicates
  * PUT /api/carousel/reorder
  */
 export const reorderCarousels = async (req, res) => {
@@ -672,14 +777,33 @@ export const reorderCarousels = async (req, res) => {
     let updates = [];
 
     if (Array.isArray(orderedIds) && orderedIds.length > 0) {
-      for (let i = 0; i < orderedIds.length; i += 1) {
-        const id = String(orderedIds[i] || "");
-        if (!isValidObjectId(id)) {
-          return res.status(400).json({ success: false, message: `Invalid carousel ID: ${id}` });
+      const seenIds = new Set();
+      for (const rawId of orderedIds) {
+        const id = String(rawId || "");
+        if (!isValidObjectId(id) || seenIds.has(id)) {
+          return res.status(400).json({ success: false, message: `Invalid or duplicate carousel ID: ${id}` });
         }
-        updates.push({ id, sortOrder: i + 1 });
+        seenIds.add(id);
+      }
+      // Assign sequential 1..N per categoryId group so each category has unique sortOrder values
+      const docs = await Carousel.find({}).select("_id categoryId").lean();
+      const docMap = new Map(docs.map((d) => [String(d._id), d]));
+      const nextByCategory = new Map();
+      for (const id of orderedIds) {
+        const doc = docMap.get(String(id));
+        if (!doc) {
+          return res.status(404).json({ success: false, message: `Carousel not found: ${id}` });
+        }
+        const key = doc.categoryId ? String(doc.categoryId) : "global";
+        const nextVal = (nextByCategory.get(key) || 0) + 1;
+        nextByCategory.set(key, nextVal);
+        updates.push({ id: String(id), categoryId: doc.categoryId || null, sortOrder: nextVal });
       }
     } else if (Array.isArray(items) && items.length > 0) {
+      const docs = await Carousel.find({}).select("_id categoryId sortOrder").lean();
+      const docMap = new Map(docs.map((d) => [String(d._id), d]));
+      const targetIds = new Set();
+
       for (const item of items) {
         const id = String(item?._id || item?.id || "");
         const sortOrder = parsePositiveInteger(item?.sortOrder);
@@ -689,7 +813,32 @@ export const reorderCarousels = async (req, res) => {
             message: "Each reorder item requires a valid _id and positive integer sortOrder",
           });
         }
-        updates.push({ id, sortOrder });
+        const doc = docMap.get(id);
+        if (!doc) {
+          return res.status(404).json({ success: false, message: `Carousel not found: ${id}` });
+        }
+        targetIds.add(id);
+        updates.push({ id, categoryId: doc.categoryId || null, sortOrder });
+      }
+
+      // Verify no duplicate (categoryId, sortOrder) inside request or against untouched docs
+      const usedKeys = new Set();
+      for (const d of docs) {
+        if (!targetIds.has(String(d._id))) {
+          const k = `${d.categoryId ? String(d.categoryId) : "global"}::${d.sortOrder}`;
+          usedKeys.add(k);
+        }
+      }
+      for (const u of updates) {
+        const k = `${u.categoryId ? String(u.categoryId) : "global"}::${u.sortOrder}`;
+        if (usedKeys.has(k)) {
+          return res.status(409).json({
+            success: false,
+            message: `Order ${u.sortOrder} is already used in that category.`,
+            code: "DUPLICATE_SORT_ORDER",
+          });
+        }
+        usedKeys.add(k);
       }
     } else {
       return res.status(400).json({
@@ -697,6 +846,17 @@ export const reorderCarousels = async (req, res) => {
         message: "orderedIds or items array is required",
       });
     }
+
+    // Two-phase update prevents transient E11000 unique index collisions when swapping sortOrder values
+    const TEMP_OFFSET = 1000000;
+    await Carousel.bulkWrite(
+      updates.map((u, idx) => ({
+        updateOne: {
+          filter: { _id: u.id },
+          update: { $set: { sortOrder: TEMP_OFFSET + idx + 1 } },
+        },
+      }))
+    );
 
     await Carousel.bulkWrite(
       updates.map((u) => ({
