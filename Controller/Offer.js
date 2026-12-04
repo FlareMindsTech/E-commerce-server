@@ -1,5 +1,8 @@
 import Offer from "../Models/Offer.js";
 import Product from "../Models/Product.js";
+import Order from "../Models/Order.js";
+import CouponUsage from "../Models/CouponUsage.js";
+import { calculateCouponDiscount } from "../Utils/pricingConfig.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -8,24 +11,48 @@ import {
   handleControllerError,
 } from "../Utils/validation.js";
 
+const normalizeCouponCode = (raw) => {
+  const clean = asNonEmptyString(raw);
+  return clean ? clean.toUpperCase() : null;
+};
+
+const parseStrictBoolean = (value) => {
+  if (typeof value === "boolean") return { valid: true, value };
+  return { valid: false, value: null };
+};
+
 // Create Offer
 export const createOffer = async (req, res) => {
   try {
-    const couponcode = asNonEmptyString(req.body?.couponcode);
+    const couponcode = normalizeCouponCode(req.body?.couponcode);
     const discount_type = req.body?.discount_type;
     const discount_value = Number(req.body?.discount_value);
-    const min_order_amount = Number(req.body?.min_order_amount || 0);
+    const min_order_amount =
+      req.body?.min_order_amount !== undefined && req.body?.min_order_amount !== ""
+        ? Number(req.body.min_order_amount)
+        : 0;
     const expiry_date = req.body?.expiry_date;
     const usage_limit =
-      req.body?.usage_limit !== undefined ? Number(req.body.usage_limit) : 1;
+      req.body?.usage_limit !== undefined && req.body?.usage_limit !== ""
+        ? Number(req.body.usage_limit)
+        : 100;
+    const per_user_limit =
+      req.body?.per_user_limit !== undefined && req.body?.per_user_limit !== ""
+        ? Number(req.body.per_user_limit)
+        : 1;
+    const isActiveInput = req.body?.isActive;
     const category = req.body?.category;
     const product = req.body?.product;
 
     if (!couponcode || !["flat", "percent"].includes(discount_type) || !expiry_date) {
       return res.status(400).json({ message: "Missing or invalid offer fields" });
     }
+    const parsedExpiry = new Date(expiry_date);
+    if (Number.isNaN(parsedExpiry.getTime())) {
+      return res.status(400).json({ message: "Invalid expiry date" });
+    }
     if (!Number.isFinite(discount_value) || discount_value < 0) {
-      return res.status(400).json({ message: "Invalid discount value" });
+      return res.status(400).json({ message: "Discount value cannot be negative" });
     }
     if (discount_type === "percent" && discount_value > 100) {
       return res.status(400).json({ message: "Percentage discount cannot exceed 100%" });
@@ -36,27 +63,71 @@ export const createOffer = async (req, res) => {
     if (!Number.isInteger(usage_limit) || usage_limit < 0) {
       return res.status(400).json({ message: "Usage limit must be a non-negative integer" });
     }
+    if (!Number.isInteger(per_user_limit) || per_user_limit < 1) {
+      return res.status(400).json({ message: "Per customer limit must be at least 1" });
+    }
+
+    let isActive = true;
+    if (isActiveInput !== undefined) {
+      const parsedBool = parseStrictBoolean(isActiveInput);
+      if (!parsedBool.valid) {
+        return res.status(400).json({ message: "isActive must be a boolean" });
+      }
+      isActive = parsedBool.value;
+    }
+
+    const existingDuplicate = await Offer.findOne({
+      couponcode: { $regex: `^${escapeRegex(couponcode)}$`, $options: "i" },
+    }).lean();
+    if (existingDuplicate) {
+      return res.status(409).json({
+        success: false,
+        message: `Coupon code "${couponcode}" already exists`,
+        code: "DUPLICATE_COUPON",
+      });
+    }
 
     const offerData = {
       couponcode,
       discount_type,
       discount_value,
       min_order_amount,
-      expiry_date,
+      expiry_date: parsedExpiry,
       usage_limit,
+      per_user_limit,
+      used_count: 0,
+      reserved_count: 0,
+      isActive,
+      category: null,
+      product: null,
     };
-    if (category && isValidObjectId(String(category))) offerData.category = category;
-    if (product && isValidObjectId(String(product))) offerData.product = product;
 
-    const offer = new Offer(offerData);
-    await offer.save();
-    res.status(201).json({ message: "Offer created successfully", offer });
+    if (product !== undefined && product !== null && product !== "") {
+      if (!isValidObjectId(String(product))) {
+        return res.status(400).json({ message: "Invalid product ID" });
+      }
+      offerData.product = product;
+    }
+    if (category !== undefined && category !== null && category !== "") {
+      if (!isValidObjectId(String(category))) {
+        return res.status(400).json({ message: "Invalid category ID" });
+      }
+      if (!offerData.product) {
+        offerData.category = category;
+      }
+    }
+
+    const offer = await Offer.create(offerData);
+    await offer.populate("category", "name");
+    await offer.populate("product", "name");
+
+    return res.status(201).json({ message: "Offer created successfully", offer });
   } catch (error) {
     return handleControllerError(res, error, "Create Offer Error");
   }
 };
 
-// Get all offers (bounded pagination; public sees only active unexpired offers)
+// Get all offers (bounded pagination; public sees only active unexpired available offers)
 export const getAllOffers = async (req, res) => {
   try {
     const callerRole = (req.user?.role || "").toLowerCase();
@@ -64,7 +135,16 @@ export const getAllOffers = async (req, res) => {
 
     const query = isAdmin
       ? {}
-      : { expiry_date: { $gt: new Date() }, usage_limit: { $gt: 0 } };
+      : {
+          isActive: { $ne: false },
+          expiry_date: { $gt: new Date() },
+          $expr: {
+            $lt: [
+              { $add: [{ $ifNull: ["$used_count", 0] }, { $ifNull: ["$reserved_count", 0] }] },
+              { $ifNull: ["$usage_limit", 0] },
+            ],
+          },
+        };
 
     const { limit, skip } = parsePagination(req.query, {
       defaultLimit: 100,
@@ -100,88 +180,166 @@ export const getOfferById = async (req, res) => {
   }
 };
 
-// Update offer
+// Update offer (never allows mutating system-controlled used_count / reserved_count)
 export const updateOffer = async (req, res) => {
   try {
     if (!isValidObjectId(req.params.id)) {
       return res.status(400).json({ message: "Invalid offer ID" });
     }
 
-    const updates = {};
+    const existingOffer = await Offer.findById(req.params.id);
+    if (!existingOffer) return res.status(404).json({ message: "Offer not found" });
+
     if (req.body?.couponcode !== undefined) {
-      const code = asNonEmptyString(req.body.couponcode);
+      const code = normalizeCouponCode(req.body.couponcode);
       if (!code) return res.status(400).json({ message: "Invalid coupon code" });
-      updates.couponcode = code;
+
+      const conflict = await Offer.findOne({
+        _id: { $ne: existingOffer._id },
+        couponcode: { $regex: `^${escapeRegex(code)}$`, $options: "i" },
+      }).lean();
+      if (conflict) {
+        return res.status(409).json({
+          success: false,
+          message: `Coupon code "${code}" already exists`,
+          code: "DUPLICATE_COUPON",
+        });
+      }
+      existingOffer.couponcode = code;
     }
+
     if (req.body?.discount_type !== undefined) {
       if (!["flat", "percent"].includes(req.body.discount_type)) {
         return res.status(400).json({ message: "Invalid discount type" });
       }
-      updates.discount_type = req.body.discount_type;
+      existingOffer.discount_type = req.body.discount_type;
     }
+
     if (req.body?.discount_value !== undefined) {
       const val = Number(req.body.discount_value);
       if (!Number.isFinite(val) || val < 0) {
-        return res.status(400).json({ message: "Invalid discount value" });
+        return res.status(400).json({ message: "Discount value cannot be negative" });
       }
-      updates.discount_value = val;
+      existingOffer.discount_value = val;
     }
+
+    if (existingOffer.discount_type === "percent" && existingOffer.discount_value > 100) {
+      return res.status(400).json({ message: "Percentage discount cannot exceed 100%" });
+    }
+
     if (req.body?.min_order_amount !== undefined) {
-      const minAmt = Number(req.body.min_order_amount);
+      const minAmt = Number(req.body.min_order_amount || 0);
       if (!Number.isFinite(minAmt) || minAmt < 0) {
         return res.status(400).json({ message: "Invalid minimum order amount" });
       }
-      updates.min_order_amount = minAmt;
+      existingOffer.min_order_amount = minAmt;
     }
+
     if (req.body?.usage_limit !== undefined) {
       const lim = Number(req.body.usage_limit);
       if (!Number.isInteger(lim) || lim < 0) {
-        return res.status(400).json({ message: "Invalid usage limit" });
+        return res.status(400).json({ message: "Usage limit must be a non-negative integer" });
       }
-      updates.usage_limit = lim;
-    }
-    if (req.body?.expiry_date) updates.expiry_date = req.body.expiry_date;
-    if (req.body?.category && isValidObjectId(String(req.body.category))) {
-      updates.category = req.body.category;
-    }
-    if (req.body?.product && isValidObjectId(String(req.body.product))) {
-      updates.product = req.body.product;
+      existingOffer.usage_limit = lim;
     }
 
-    const updatedOffer = await Offer.findByIdAndUpdate(req.params.id, updates, {
-      new: true,
-      runValidators: true,
-    });
+    if (req.body?.per_user_limit !== undefined) {
+      const perUser = Number(req.body.per_user_limit);
+      if (!Number.isInteger(perUser) || perUser < 1) {
+        return res.status(400).json({ message: "Per customer limit must be at least 1" });
+      }
+      existingOffer.per_user_limit = perUser;
+    }
 
-    if (!updatedOffer) return res.status(404).json({ message: "Offer not found" });
+    if (req.body?.isActive !== undefined) {
+      const parsedBool = parseStrictBoolean(req.body.isActive);
+      if (!parsedBool.valid) {
+        return res.status(400).json({ message: "isActive must be a boolean" });
+      }
+      existingOffer.isActive = parsedBool.value;
+    }
 
-    await updatedOffer.populate("category", "name");
-    await updatedOffer.populate("product", "name");
+    if (req.body?.expiry_date !== undefined) {
+      const parsedExpiry = new Date(req.body.expiry_date);
+      if (Number.isNaN(parsedExpiry.getTime())) {
+        return res.status(400).json({ message: "Invalid expiry date" });
+      }
+      existingOffer.expiry_date = parsedExpiry;
+    }
 
-    res.json({ message: "Offer updated successfully", updatedOffer });
+    if (req.body?.product !== undefined) {
+      if (req.body.product === null || req.body.product === "") {
+        existingOffer.product = null;
+      } else if (isValidObjectId(String(req.body.product))) {
+        existingOffer.product = req.body.product;
+        existingOffer.category = null;
+      } else {
+        return res.status(400).json({ message: "Invalid product ID" });
+      }
+    }
+
+    if (req.body?.category !== undefined) {
+      if (req.body.category === null || req.body.category === "") {
+        existingOffer.category = null;
+      } else if (isValidObjectId(String(req.body.category))) {
+        if (!existingOffer.product) {
+          existingOffer.category = req.body.category;
+        }
+      } else {
+        return res.status(400).json({ message: "Invalid category ID" });
+      }
+    }
+
+    await existingOffer.save();
+    await existingOffer.populate("category", "name");
+    await existingOffer.populate("product", "name");
+
+    return res.json({ message: "Offer updated successfully", updatedOffer: existingOffer });
   } catch (error) {
     return handleControllerError(res, error, "Update Offer Error");
   }
 };
 
-// Delete offer
+// Delete offer (preserves historical order references by deactivating if already used in orders)
 export const deleteOffer = async (req, res) => {
   try {
     if (!isValidObjectId(req.params.id)) {
       return res.status(400).json({ message: "Invalid offer ID" });
     }
-    const deletedOffer = await Offer.findByIdAndDelete(req.params.id);
-    if (!deletedOffer) return res.status(404).json({ message: "Offer not found" });
-    res.json({ message: "Offer deleted successfully" });
+    const existingOffer = await Offer.findById(req.params.id);
+    if (!existingOffer) return res.status(404).json({ message: "Offer not found" });
+
+    const [linkedOrder, linkedUsage] = await Promise.all([
+      Order.findOne({
+        $or: [{ offer: existingOffer._id }, { couponCode: existingOffer.couponcode }],
+      })
+        .select("_id")
+        .lean(),
+      CouponUsage.findOne({ couponId: existingOffer._id }).select("_id").lean(),
+    ]);
+
+    if (linkedOrder || linkedUsage || (existingOffer.used_count || 0) > 0) {
+      existingOffer.isActive = false;
+      await existingOffer.save();
+      return res.json({
+        success: true,
+        deactivated: true,
+        message: "Coupon is referenced by order history and was deactivated to preserve records",
+        offer: existingOffer,
+      });
+    }
+
+    await Offer.findByIdAndDelete(existingOffer._id);
+    return res.json({ success: true, deleted: true, message: "Offer deleted successfully" });
   } catch (error) {
     return handleControllerError(res, error, "Delete Offer Error");
   }
 };
 
-// Validate Offer (case-insensitive string-safe + product/category/min amount checks)
+// Validate Offer (case-insensitive, read-only: NEVER consumes or mutates usage limits)
 export const validateOffer = async (req, res) => {
   try {
-    const couponcode = asNonEmptyString(req.body?.couponcode);
+    const couponcode = normalizeCouponCode(req.body?.couponcode);
     if (!couponcode) {
       return res.status(400).json({ message: "Coupon code is required" });
     }
@@ -194,41 +352,81 @@ export const validateOffer = async (req, res) => {
 
     if (!offer) return res.status(404).json({ message: "Invalid coupon code" });
 
-    if (new Date() > new Date(offer.expiry_date)) {
+    if (offer.isActive === false) {
+      return res.status(400).json({ message: "This coupon is currently inactive" });
+    }
+
+    if (new Date() >= new Date(offer.expiry_date)) {
       return res.status(400).json({ message: "This coupon has expired" });
     }
 
-    if (offer.usage_limit <= 0) {
+    const consumedAndReserved = (Number(offer.used_count) || 0) + (Number(offer.reserved_count) || 0);
+    if (consumedAndReserved >= (Number(offer.usage_limit) || 0)) {
       return res.status(400).json({ message: "Coupon usage limit exceeded" });
     }
 
-    const { productId, amount } = req.body || {};
-    if (amount !== undefined && amount !== null) {
-      const orderAmt = Number(amount);
-      if (offer.min_order_amount && orderAmt < offer.min_order_amount) {
+    // Per-customer limit check if authenticated customer is present via optionalAuth
+    if (req.user?.id) {
+      const maxPerUser = Number(offer.per_user_limit || 1);
+      const userCount = await CouponUsage.countDocuments({
+        couponId: offer._id,
+        userId: req.user.id,
+        status: { $in: ["reserved", "consumed"] },
+      });
+      if (userCount >= maxPerUser) {
         return res.status(400).json({
-          message: `Minimum amount Rs. ${offer.min_order_amount} required for this coupon`,
+          message: `You have reached the usage limit (${maxPerUser}) for coupon "${offer.couponcode}"`,
         });
       }
     }
 
-    if (productId && isValidObjectId(String(productId))) {
-      if (offer.product && offer.product._id.toString() !== String(productId)) {
+    const { productId, amount } = req.body || {};
+
+    if (productId !== undefined && productId !== null && productId !== "") {
+      if (!isValidObjectId(String(productId))) {
+        return res.status(400).json({ message: "Invalid product ID" });
+      }
+      const offerProdId = offer.product?._id ? offer.product._id.toString() : offer.product ? String(offer.product) : null;
+      const offerCatId = offer.category?._id ? offer.category._id.toString() : offer.category ? String(offer.category) : null;
+
+      if (offerProdId && offerProdId !== String(productId)) {
         return res
           .status(400)
           .json({ message: "This coupon is not applicable to this product" });
       }
-      if (offer.category && !offer.product) {
-        const prod = await Product.findById(productId).select("category");
-        if (prod && prod.category?.toString() !== offer.category._id.toString()) {
+      if (offerCatId && !offerProdId) {
+        const prod = await Product.findById(productId).select("category").lean();
+        const prodCatId = prod?.category?._id ? prod.category._id.toString() : prod?.category ? String(prod.category) : null;
+        if (!prod || prodCatId !== offerCatId) {
           return res
             .status(400)
             .json({ message: "This coupon is not applicable to this product category" });
         }
       }
+    } else if (offer.product || offer.category) {
+      // Scoped coupon cannot be blindly validated without product context when productId omitted unless cart matches on checkout
     }
 
-    res.json({ success: true, message: "Coupon is valid", offer });
+    let discountAmount = 0;
+    if (amount !== undefined && amount !== null && amount !== "") {
+      const orderAmt = Number(amount);
+      if (!Number.isFinite(orderAmt) || orderAmt < 0) {
+        return res.status(400).json({ message: "Invalid order amount" });
+      }
+      if (offer.min_order_amount && orderAmt < offer.min_order_amount) {
+        return res.status(400).json({
+          message: `Minimum amount Rs. ${offer.min_order_amount} required for this coupon`,
+        });
+      }
+      discountAmount = calculateCouponDiscount(offer, orderAmt);
+    }
+
+    return res.json({
+      success: true,
+      message: "Coupon is valid",
+      discountAmount,
+      offer,
+    });
   } catch (error) {
     return handleControllerError(res, error, "Validate Offer Error");
   }

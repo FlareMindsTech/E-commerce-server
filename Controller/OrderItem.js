@@ -97,7 +97,9 @@ export const createOrderItem = async (req, res) => {
       });
       if (
         offer &&
-        offer.usage_limit > 0 &&
+        offer.isActive !== false &&
+        (Number(offer.used_count) || 0) + (Number(offer.reserved_count) || 0) <
+          (Number(offer.usage_limit) || 0) &&
         new Date(offer.expiry_date) > new Date()
       ) {
         const lineSubtotal = authoritativePrice * qty;

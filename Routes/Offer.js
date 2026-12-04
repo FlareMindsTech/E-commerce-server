@@ -13,7 +13,7 @@ import { paymentLimiter } from "../Middleware/rateLimiter.js";
 const router = express.Router();
 
 router.post("/create", Auth, authorizeRoles("admin", "super admin"), createOffer);
-router.post("/validate", paymentLimiter, validateOffer);
+router.post("/validate", paymentLimiter, optionalAuth, validateOffer);
 router.get("/all", optionalAuth, getAllOffers);
 router.get("/Id/:id", Auth, authorizeRoles("admin", "super admin"), getOfferById);
 router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), updateOffer);

@@ -10,6 +10,7 @@ const couponUsageSchema = new mongoose.Schema(
     couponCode: {
       type: String,
       trim: true,
+      uppercase: true,
     },
     userId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -25,6 +26,10 @@ const couponUsageSchema = new mongoose.Schema(
       type: String,
       enum: ["reserved", "consumed", "released", "expired"],
       default: "reserved",
+    },
+    reason: {
+      type: String,
+      trim: true,
     },
     reservedAt: {
       type: Date,
@@ -42,14 +47,8 @@ const couponUsageSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// Enforces one active/consumed coupon usage per user per coupon at database level
-couponUsageSchema.index(
-  { couponId: 1, userId: 1 },
-  {
-    unique: true,
-    partialFilterExpression: { status: { $in: ["reserved", "consumed"] } },
-  }
-);
+// Non-unique lookup index supports per_user_limit >= 1 cleanly without blocking multi-use coupons
+couponUsageSchema.index({ couponId: 1, userId: 1, status: 1 });
 couponUsageSchema.index({ orderId: 1 });
 couponUsageSchema.index({ status: 1, reservedAt: 1 });
 

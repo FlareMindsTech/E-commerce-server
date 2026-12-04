@@ -7,6 +7,7 @@ const offerSchema = new mongoose.Schema(
       unique: true,
       required: true,
       trim: true,
+      uppercase: true,
     },
     discount_type: {
       type: String,
@@ -37,23 +38,35 @@ const offerSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    reserved_count: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     per_user_limit: {
       type: Number,
       default: 1,
       min: 1,
     },
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
     category: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Category",
+      default: null,
     },
     product: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Product",
+      default: null,
     },
   },
   { timestamps: true }
 );
 
 offerSchema.index({ expiry_date: 1 });
+offerSchema.index({ isActive: 1, expiry_date: 1 });
 
 export default mongoose.model("Offer", offerSchema);

@@ -24,6 +24,7 @@ import notificationRoutes from "./Routes/Notification.js";
 import carouselRoutes from "./Routes/Carousel.js";
 import colorRoutes from "./Routes/Color.js";
 import faqRoutes from "./Routes/Faq.js";
+import settingsRoutes from "./Routes/Settings.js";
 import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
 import { startReservationExpiryWorker } from "./Utils/reservationExpiry.js";
@@ -188,6 +189,7 @@ app.use("/api/notifications", notificationRoutes);
 app.use("/api/carousel", carouselRoutes);
 app.use("/api/colors", colorRoutes);
 app.use("/api/faqs", faqRoutes);
+app.use("/api/settings", settingsRoutes);
 
 // 404 handler for unknown routes
 app.use((_req, res) => {
@@ -261,6 +263,12 @@ if (isMainModule && process.env.NODE_ENV !== "test") {
         }
       } catch (migErr) {
         logger.error("Failed to migrate legacy carousels", { error: migErr?.message });
+      }
+      try {
+        const { default: CouponUsage } = await import("./Models/CouponUsage.js");
+        await CouponUsage.collection.dropIndex("couponId_1_userId_1").catch(() => {});
+      } catch {
+        // Ignore if legacy index does not exist
       }
       startReservationExpiryWorker();
     })

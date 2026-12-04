@@ -69,9 +69,9 @@ export const releaseReservedCouponsForOrder = async (
       { new: true, session: session || undefined }
     );
     if (updatedUsage && usage.couponId) {
-      await Offer.findByIdAndUpdate(
-        usage.couponId,
-        { $inc: { usage_limit: 1 } },
+      await Offer.findOneAndUpdate(
+        { _id: usage.couponId, reserved_count: { $gt: 0 } },
+        { $inc: { reserved_count: -1 } },
         { session: session || undefined }
       );
       releasedCount += 1;
