@@ -67,6 +67,43 @@ const orderItemSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+
+    // Immutable tax classification snapshot recorded at order creation time
+    taxRuleIdSnapshot: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    taxRuleNameSnapshot: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    taxRuleCodeSnapshot: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    hsnCodeSnapshot: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    taxRateSnapshot: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 100,
+    },
+
+    taxAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
   },
   { timestamps: true }
 );

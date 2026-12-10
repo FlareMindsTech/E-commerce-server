@@ -77,6 +77,11 @@ const productSchema = new mongoose.Schema(
       ref: "Category",
       required: [true, "Product must belong to a category"],
     },
+    taxRuleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "TaxRule",
+      default: null,
+    },
     name: {
       type: String,
       required: [true, "Product name is required"],
@@ -137,5 +142,6 @@ productSchema.index({ status: 1, isActive: 1, createdAt: -1 });
 productSchema.index({ "variants.sku": 1 });
 productSchema.index({ "variants.mainColorId": 1 });
 productSchema.index({ name: 1 });
+productSchema.index({ taxRuleId: 1 });
 
 export default mongoose.model("Product", productSchema);

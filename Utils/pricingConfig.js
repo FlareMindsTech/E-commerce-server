@@ -1,8 +1,36 @@
 import StoreSettings from "../Models/StoreSettings.js";
+import TaxRule from "../Models/TaxRule.js";
+import { logger } from "./logger.js";
+
+export const roundCurrency = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round((num + Number.EPSILON) * 100) / 100;
+};
+
+/**
+ * Checks whether a TaxRule is currently active and within its effective date window.
+ */
+export const isTaxRuleUsable = (rule, now = new Date()) => {
+  if (!rule || rule.isActive !== true) return false;
+  const rate = Number(rule.rate);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) return false;
+
+  const refTime = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  if (rule.effectiveFrom) {
+    const fromTime = new Date(rule.effectiveFrom).getTime();
+    if (Number.isNaN(fromTime) || refTime < fromTime) return false;
+  }
+  if (rule.effectiveTo) {
+    const toTime = new Date(rule.effectiveTo).getTime();
+    if (Number.isNaN(toTime) || refTime > toTime) return false;
+  }
+  return true;
+};
 
 /**
  * Business pricing & reservation configuration.
- * All rates default to the existing application behavior (0% tax, free shipping, 15m reservation)
+ * All rates default to the existing application behavior (tax disabled, free shipping, 15m reservation)
  * and can be overridden via database StoreSettings (preferred) or environment variables.
  */
 export const getPricingConfig = () => {
@@ -21,6 +49,9 @@ export const getPricingConfig = () => {
 
   return {
     taxEnabled,
+    defaultTaxRuleId: null,
+    defaultTaxRule: null,
+    legacyTaxRate: defaultTaxRate,
     defaultTaxRate,
     taxRate: defaultTaxRate,
     freeShippingThreshold,
@@ -34,12 +65,56 @@ export const getPricingConfig = () => {
 };
 
 /**
- * Load active StoreSettings from MongoDB, safely falling back to env defaults on missing/error.
+ * Safe one-time migration helper:
+ * If an existing StoreSettings document has a legacy taxRate > 0 and no defaultTaxRuleId yet,
+ * creates a TaxRule for it and links StoreSettings.defaultTaxRuleId without altering customer pricing.
+ */
+export const ensureDefaultTaxRuleFromLegacySettings = async () => {
+  try {
+    const doc = await StoreSettings.findOne({ key: "pricing" });
+    if (!doc || doc.defaultTaxRuleId) return false;
+
+    const legacyRate = Number(doc.taxRate);
+    if (!Number.isFinite(legacyRate) || legacyRate <= 0 || legacyRate > 100) {
+      return false;
+    }
+
+    const roundedRate = roundCurrency(legacyRate);
+    let rule = await TaxRule.findOne({ code: "LEGACY_DEFAULT_TAX" });
+    if (!rule) {
+      rule = await TaxRule.create({
+        name: "Migrated Store Tax",
+        code: "LEGACY_DEFAULT_TAX",
+        hsnCode: "",
+        rate: roundedRate,
+        isActive: true,
+      });
+    }
+
+    doc.defaultTaxRuleId = rule._id;
+    await doc.save();
+    logger.info("migrated_legacy_tax_rate_to_rule", {
+      taxRuleId: String(rule._id),
+      rate: roundedRate,
+    });
+    return true;
+  } catch (err) {
+    logger.warn("legacy_tax_rate_migration_skipped", { error: err?.message });
+    return false;
+  }
+};
+
+/**
+ * Load active StoreSettings from MongoDB (with optional populated defaultTaxRule),
+ * safely falling back to env defaults on missing/error.
  */
 export const getActivePricingSettings = async () => {
   const envDefaults = getPricingConfig();
   const fallback = {
     taxEnabled: envDefaults.taxEnabled,
+    defaultTaxRuleId: null,
+    defaultTaxRule: null,
+    legacyTaxRate: envDefaults.defaultTaxRate,
     taxRate: envDefaults.defaultTaxRate,
     shippingFee: envDefaults.defaultShippingFee,
     freeShippingThreshold: envDefaults.freeShippingThreshold,
@@ -49,22 +124,100 @@ export const getActivePricingSettings = async () => {
     const doc = await StoreSettings.findOne({ key: "pricing" }).lean();
     if (!doc) return fallback;
 
-    const taxRate = Number(doc.taxRate);
+    let defaultTaxRule = null;
+    let defaultTaxRuleId = null;
+
+    if (doc.defaultTaxRuleId) {
+      if (typeof doc.defaultTaxRuleId === "object" && doc.defaultTaxRuleId.rate !== undefined) {
+        defaultTaxRule = doc.defaultTaxRuleId;
+        defaultTaxRuleId = String(doc.defaultTaxRuleId._id);
+      } else {
+        defaultTaxRuleId = String(doc.defaultTaxRuleId);
+        try {
+          defaultTaxRule = await TaxRule.findById(defaultTaxRuleId).lean();
+        } catch {
+          defaultTaxRule = null;
+        }
+      }
+    }
+
+    const legacyRaw = Number(doc.taxRate);
+    const legacyTaxRate =
+      Number.isFinite(legacyRaw) && legacyRaw >= 0 && legacyRaw <= 100
+        ? roundCurrency(legacyRaw)
+        : fallback.legacyTaxRate;
     const shippingFee = Number(doc.shippingFee);
     const freeShippingThreshold = Number(doc.freeShippingThreshold);
 
     return {
       taxEnabled: typeof doc.taxEnabled === "boolean" ? doc.taxEnabled : fallback.taxEnabled,
-      taxRate: Number.isFinite(taxRate) && taxRate >= 0 && taxRate <= 100 ? taxRate : fallback.taxRate,
-      shippingFee: Number.isFinite(shippingFee) && shippingFee >= 0 ? shippingFee : fallback.shippingFee,
+      defaultTaxRuleId,
+      defaultTaxRule,
+      legacyTaxRate,
+      taxRate: legacyTaxRate,
+      shippingFee:
+        Number.isFinite(shippingFee) && shippingFee >= 0
+          ? roundCurrency(shippingFee)
+          : fallback.shippingFee,
       freeShippingThreshold:
         Number.isFinite(freeShippingThreshold) && freeShippingThreshold >= 0
-          ? freeShippingThreshold
+          ? roundCurrency(freeShippingThreshold)
           : fallback.freeShippingThreshold,
     };
   } catch {
     return fallback;
   }
+};
+
+/**
+ * Authoritative coupon scope eligibility & eligible subtotal calculator.
+ * Determines which lines match the offer's scope (all / product / category) and returns
+ * the matching indices plus the exact 2-decimal eligible subtotal.
+ */
+export const calculateEligibleSubtotal = (lines = [], offer = null) => {
+  if (!Array.isArray(lines) || lines.length === 0 || !offer) {
+    return { eligibleIndices: [], eligibleSubtotal: 0 };
+  }
+
+  const offerProdId = offer.product?._id
+    ? String(offer.product._id)
+    : offer.product
+      ? String(offer.product)
+      : null;
+  const offerCatId = offer.category?._id
+    ? String(offer.category._id)
+    : offer.category
+      ? String(offer.category)
+      : null;
+
+  const eligibleIndices = [];
+  let eligibleSubtotal = 0;
+
+  lines.forEach((line, idx) => {
+    const lineProdId = line.productId?._id
+      ? String(line.productId._id)
+      : line.productId
+        ? String(line.productId)
+        : null;
+    const lineCatId = line.productCategory?._id
+      ? String(line.productCategory._id)
+      : line.productCategory
+        ? String(line.productCategory)
+        : null;
+
+    const matchProd = !offerProdId || lineProdId === offerProdId;
+    const matchCat = !offerCatId || Boolean(offerProdId) || lineCatId === offerCatId;
+
+    if (matchProd && matchCat) {
+      eligibleIndices.push(idx);
+      eligibleSubtotal += Number(line.unitPrice || 0) * Number(line.quantity || 0);
+    }
+  });
+
+  return {
+    eligibleIndices,
+    eligibleSubtotal: roundCurrency(eligibleSubtotal),
+  };
 };
 
 /**
@@ -80,35 +233,297 @@ export const calculateCouponDiscount = (offer, eligibleAmount) => {
       ? Math.min(val, base)
       : Math.min((base * val) / 100, base);
 
-  return Number(Math.max(0, raw).toFixed(2));
+  return roundCurrency(raw);
+};
+
+/**
+ * Proportionally allocates an order-level coupon discount across eligible line items in integer paise
+ * so the sum of line discounts matches totalOrderDiscount down to the exact 0.01 currency unit.
+ */
+export const allocateCouponDiscountAcrossLines = (lines = [], eligibleIndices = [], totalOrderDiscount = 0) => {
+  const result = lines.map((l) => ({
+    ...l,
+    itemDiscount: roundCurrency(l.itemDiscount || 0),
+  }));
+
+  const discountPaiseTarget = Math.round(Math.max(0, Number(totalOrderDiscount) || 0) * 100);
+  if (!Array.isArray(eligibleIndices) || eligibleIndices.length === 0 || discountPaiseTarget <= 0) {
+    return result;
+  }
+
+  const lineSubtotalsPaise = eligibleIndices.map((idx) => {
+    const line = result[idx];
+    return Math.max(0, Math.round(Number(line.unitPrice || 0) * Number(line.quantity || 0) * 100));
+  });
+
+  const eligibleTotalPaise = lineSubtotalsPaise.reduce((sum, p) => sum + p, 0);
+  if (eligibleTotalPaise <= 0) return result;
+
+  let remainingDiscountPaise = Math.min(discountPaiseTarget, eligibleTotalPaise);
+  let remainingBasePaise = eligibleTotalPaise;
+
+  eligibleIndices.forEach((lineIdx, pos) => {
+    const linePaise = lineSubtotalsPaise[pos];
+    let allocPaise = 0;
+
+    if (pos === eligibleIndices.length - 1 || linePaise >= remainingBasePaise) {
+      allocPaise = Math.min(linePaise, remainingDiscountPaise);
+    } else if (remainingBasePaise > 0) {
+      allocPaise = Math.min(
+        linePaise,
+        remainingDiscountPaise,
+        Math.round((remainingDiscountPaise * linePaise) / remainingBasePaise)
+      );
+    }
+
+    result[lineIdx].itemDiscount = roundCurrency(allocPaise / 100);
+    remainingDiscountPaise -= allocPaise;
+    remainingBasePaise -= linePaise;
+  });
+
+  return result;
+};
+
+/**
+ * Resolves the effective tax rule for a product according to the authoritative priority order:
+ * 1. Product.taxRuleId (if active & effective)
+ * 2. StoreSettings.defaultTaxRuleId (if active & effective)
+ * 3. Legacy StoreSettings.taxRate (only when defaultTaxRuleId is not configured)
+ * 4. 0% fallback (with warning logged for visibility)
+ */
+export const resolveApplicableTaxRule = ({
+  productTaxRule = null,
+  productTaxRuleId = null,
+  settings = {},
+  now = new Date(),
+  productId = null,
+  productName = null,
+}) => {
+  if (!settings?.taxEnabled) {
+    return {
+      taxRuleIdSnapshot: null,
+      taxRuleNameSnapshot: null,
+      taxRuleCodeSnapshot: null,
+      hsnCodeSnapshot: null,
+      taxRateSnapshot: 0,
+      source: "disabled",
+    };
+  }
+
+  // Priority 1: Product-specific tax rule
+  if (productTaxRuleId || productTaxRule) {
+    if (isTaxRuleUsable(productTaxRule, now)) {
+      return {
+        taxRuleIdSnapshot: productTaxRule._id || productTaxRuleId,
+        taxRuleNameSnapshot: productTaxRule.name || null,
+        taxRuleCodeSnapshot: productTaxRule.code || null,
+        hsnCodeSnapshot: productTaxRule.hsnCode || "",
+        taxRateSnapshot: roundCurrency(productTaxRule.rate),
+        source: "product_rule",
+      };
+    }
+    logger.warn("product_tax_rule_unavailable_fallback", {
+      productId: productId ? String(productId) : null,
+      productName,
+      taxRuleId: String(productTaxRuleId),
+    });
+  }
+
+  // Priority 2: Store-wide Default Tax Rule
+  const defaultRule = settings.defaultTaxRule || null;
+  if (settings.defaultTaxRuleId || defaultRule) {
+    if (isTaxRuleUsable(defaultRule, now)) {
+      return {
+        taxRuleIdSnapshot: defaultRule._id || settings.defaultTaxRuleId,
+        taxRuleNameSnapshot: defaultRule.name || null,
+        taxRuleCodeSnapshot: defaultRule.code || null,
+        hsnCodeSnapshot: defaultRule.hsnCode || "",
+        taxRateSnapshot: roundCurrency(defaultRule.rate),
+        source: "default_rule",
+      };
+    }
+    logger.warn("default_tax_rule_unavailable_fallback", {
+      defaultTaxRuleId: settings.defaultTaxRuleId ? String(settings.defaultTaxRuleId) : null,
+      productId: productId ? String(productId) : null,
+    });
+  } else {
+    // Priority 3: Legacy StoreSettings.taxRate fallback (only when defaultTaxRuleId is unset)
+    const legacyRate = Number(settings.legacyTaxRate ?? settings.taxRate ?? settings.defaultTaxRate ?? 0);
+    if (Number.isFinite(legacyRate) && legacyRate > 0 && legacyRate <= 100) {
+      return {
+        taxRuleIdSnapshot: null,
+        taxRuleNameSnapshot: "Legacy Store Tax",
+        taxRuleCodeSnapshot: "LEGACY_RATE",
+        hsnCodeSnapshot: "",
+        taxRateSnapshot: roundCurrency(legacyRate),
+        source: "legacy_tax_rate",
+      };
+    }
+  }
+
+  // Priority 4: 0% fallback with warning logged when product has no usable classification
+  logger.warn("product_missing_tax_classification", {
+    productId: productId ? String(productId) : null,
+    productName,
+  });
+
+  return {
+    taxRuleIdSnapshot: null,
+    taxRuleNameSnapshot: null,
+    taxRuleCodeSnapshot: null,
+    hsnCodeSnapshot: null,
+    taxRateSnapshot: 0,
+    source: "none",
+  };
+};
+
+/**
+ * Calculates 2-decimal rounded tax for a single taxable line amount.
+ */
+export const calculateLineTax = (taxableAmount, rate) => {
+  const base = Math.max(0, Number(taxableAmount) || 0);
+  const safeRate = Math.max(0, Math.min(100, Number(rate) || 0));
+  return roundCurrency((base * safeRate) / 100);
+};
+
+/**
+ * Calculates tax per order item line and builds total tax + aggregated taxSummary.
+ */
+export const calculateOrderTax = (lines = [], settings = {}, taxRulesByMap = new Map(), now = new Date()) => {
+  const getRule = (id) => {
+    if (!id) return null;
+    if (taxRulesByMap instanceof Map) return taxRulesByMap.get(String(id)) || null;
+    return taxRulesByMap[String(id)] || null;
+  };
+
+  let totalTaxPaise = 0;
+  const summaryMap = new Map();
+
+  const lineDetails = lines.map((line) => {
+    const lineSubtotal = roundCurrency(Number(line.unitPrice || 0) * Number(line.quantity || 0));
+    const lineDiscount = roundCurrency(Math.min(Math.max(0, Number(line.itemDiscount || 0)), lineSubtotal));
+    const taxableAmount = roundCurrency(lineSubtotal - lineDiscount);
+
+    const ruleDoc = line.taxRule || getRule(line.productTaxRuleId);
+    const resolved = resolveApplicableTaxRule({
+      productTaxRule: ruleDoc,
+      productTaxRuleId: line.productTaxRuleId,
+      settings,
+      now,
+      productId: line.productId,
+      productName: line.productName,
+    });
+
+    const taxAmount = settings?.taxEnabled
+      ? calculateLineTax(taxableAmount, resolved.taxRateSnapshot)
+      : 0;
+    totalTaxPaise += Math.round(taxAmount * 100);
+
+    if (settings?.taxEnabled && resolved.taxRateSnapshot > 0) {
+      const summaryKey = `${resolved.taxRateSnapshot}|${resolved.taxRuleCodeSnapshot || ""}|${resolved.hsnCodeSnapshot || ""}`;
+      const prev = summaryMap.get(summaryKey) || {
+        rate: resolved.taxRateSnapshot,
+        name: resolved.taxRuleNameSnapshot,
+        code: resolved.taxRuleCodeSnapshot,
+        hsnCode: resolved.hsnCodeSnapshot || "",
+        taxableAmount: 0,
+        taxAmount: 0,
+      };
+      prev.taxableAmount = roundCurrency(prev.taxableAmount + taxableAmount);
+      prev.taxAmount = roundCurrency(prev.taxAmount + taxAmount);
+      summaryMap.set(summaryKey, prev);
+    }
+
+    return {
+      lineSubtotal,
+      lineDiscount,
+      taxableAmount,
+      taxRuleIdSnapshot: resolved.taxRuleIdSnapshot,
+      taxRuleNameSnapshot: resolved.taxRuleNameSnapshot,
+      taxRuleCodeSnapshot: resolved.taxRuleCodeSnapshot,
+      hsnCodeSnapshot: resolved.hsnCodeSnapshot,
+      taxRateSnapshot: resolved.taxRateSnapshot,
+      taxAmount,
+    };
+  });
+
+  return {
+    tax_amount: roundCurrency(totalTaxPaise / 100),
+    lineDetails,
+    taxSummary: Array.from(summaryMap.values()),
+  };
+};
+
+/**
+ * Store-level shipping fee calculator.
+ */
+export const calculateShipping = (discountedSubtotal, settings = {}) => {
+  const base = Math.max(0, Number(discountedSubtotal) || 0);
+  const shippingFee = Math.max(0, Number(settings.shippingFee ?? settings.defaultShippingFee ?? 0) || 0);
+  const freeThreshold = Math.max(0, Number(settings.freeShippingThreshold ?? 0) || 0);
+
+  if (shippingFee <= 0) return 0;
+  if (freeThreshold > 0 && base >= freeThreshold) return 0;
+  return roundCurrency(shippingFee);
 };
 
 /**
  * Authoritative single tax + shipping + final total calculator.
+ * Accepts either itemized `{ lines, discountedSubtotal, taxRulesById, now }` (preferred)
+ * or scalar `discountedSubtotal` (backward compatibility).
  */
-export const calculateOrderCharges = (discountedSubtotal, settingsOverride = null) => {
+export const calculateOrderCharges = (input, settingsOverride = null) => {
   const cfg = settingsOverride || getPricingConfig();
-  const base = Math.max(0, Number(discountedSubtotal) || 0);
 
-  const taxEnabled = Boolean(cfg.taxEnabled);
-  const taxRate = Math.max(0, Math.min(100, Number(cfg.taxRate ?? cfg.defaultTaxRate ?? 0) || 0));
-  const shippingFee = Math.max(0, Number(cfg.shippingFee ?? cfg.defaultShippingFee ?? 0) || 0);
-  const freeThreshold = Math.max(0, Number(cfg.freeShippingThreshold ?? 0) || 0);
+  if (input && typeof input === "object" && Array.isArray(input.lines)) {
+    const now = input.now || new Date();
+    const base =
+      input.discountedSubtotal !== undefined
+        ? roundCurrency(input.discountedSubtotal)
+        : roundCurrency(
+            input.lines.reduce(
+              (sum, l) =>
+                sum + Math.max(0, Number(l.unitPrice || 0) * Number(l.quantity || 0) - Number(l.itemDiscount || 0)),
+              0
+            )
+          );
 
-  const taxAmount = taxEnabled
-    ? Number(((base * taxRate) / 100).toFixed(2))
-    : 0;
+    const taxResult = calculateOrderTax(input.lines, cfg, input.taxRulesById || new Map(), now);
+    const shippingAmount = calculateShipping(base, cfg);
+    const totalAmount = roundCurrency(base + taxResult.tax_amount + shippingAmount);
 
-  let shippingAmount = 0;
-  if (shippingFee > 0) {
-    if (freeThreshold <= 0 || base < freeThreshold) {
-      shippingAmount = Number(shippingFee.toFixed(2));
-    }
+    return {
+      tax_amount: taxResult.tax_amount,
+      shipping_amount: shippingAmount,
+      total_amount: totalAmount,
+      lineDetails: taxResult.lineDetails,
+      taxSummary: taxResult.taxSummary,
+    };
   }
+
+  // Scalar fallback path for callers passing only discountedSubtotal
+  const base = roundCurrency(input);
+  const syntheticRule = resolveApplicableTaxRule({ settings: cfg });
+  const taxAmount = cfg.taxEnabled ? calculateLineTax(base, syntheticRule.taxRateSnapshot) : 0;
+  const shippingAmount = calculateShipping(base, cfg);
 
   return {
     tax_amount: taxAmount,
     shipping_amount: shippingAmount,
-    total_amount: Number((base + taxAmount + shippingAmount).toFixed(2)),
+    total_amount: roundCurrency(base + taxAmount + shippingAmount),
+    lineDetails: [],
+    taxSummary:
+      cfg.taxEnabled && syntheticRule.taxRateSnapshot > 0
+        ? [
+            {
+              rate: syntheticRule.taxRateSnapshot,
+              name: syntheticRule.taxRuleNameSnapshot,
+              code: syntheticRule.taxRuleCodeSnapshot,
+              hsnCode: syntheticRule.hsnCodeSnapshot || "",
+              taxableAmount: base,
+              taxAmount,
+            },
+          ]
+        : [],
   };
 };

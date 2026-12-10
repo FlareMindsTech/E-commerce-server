@@ -13,6 +13,12 @@ const storeSettingsSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    defaultTaxRuleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "TaxRule",
+      default: null,
+    },
+    // @deprecated Legacy global taxRate retained only for backward compatibility when defaultTaxRuleId is unset
     taxRate: {
       type: Number,
       default: 0,

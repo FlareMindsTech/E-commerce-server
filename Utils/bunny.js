@@ -91,7 +91,7 @@ export async function deleteFromBunny(pathOrUrl) {
   }
 }
 
-const ALLOWED_FOLDERS = new Set(["products", "carousel", "profile", "categories", "uploads"]);
+const ALLOWED_FOLDERS = new Set(["products", "carousel", "profile", "categories", "about", "uploads"]);
 const ALLOWED_EXT_TO_MIME = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -170,6 +170,7 @@ class BunnyStorageEngine {
           else if (req.baseUrl.includes("carousel")) candidateFolder = "carousel";
           else if (req.baseUrl.includes("user")) candidateFolder = "profile";
           else if (req.baseUrl.includes("categor")) candidateFolder = "categories";
+          else if (req.baseUrl.includes("about")) candidateFolder = "about";
         } else if (typeof req.body?.folder === "string") {
           candidateFolder = req.body.folder.trim().toLowerCase();
         }

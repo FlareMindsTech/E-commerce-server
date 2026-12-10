@@ -49,6 +49,16 @@ const couponUsageSchema = new mongoose.Schema(
 
 // Non-unique lookup index supports per_user_limit >= 1 cleanly without blocking multi-use coupons
 couponUsageSchema.index({ couponId: 1, userId: 1, status: 1 });
+// Enforces at most one concurrent active ("reserved") checkout reservation per user per coupon
+// while allowing multiple sequential historical "consumed" records when per_user_limit > 1
+couponUsageSchema.index(
+  { couponId: 1, userId: 1 },
+  {
+    name: "uniq_active_coupon_user_reservation",
+    unique: true,
+    partialFilterExpression: { status: "reserved" },
+  }
+);
 couponUsageSchema.index({ orderId: 1 });
 couponUsageSchema.index({ status: 1, reservedAt: 1 });
 

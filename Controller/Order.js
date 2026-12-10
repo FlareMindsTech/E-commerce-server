@@ -4,6 +4,7 @@ import Payment from "../Models/Payment.js";
 import Offer from "../Models/Offer.js";
 import Address from "../Models/Address.js";
 import Product from "../Models/Product.js";
+import TaxRule from "../Models/TaxRule.js";
 import User from "../Models/User.js";
 import CouponUsage from "../Models/CouponUsage.js";
 import razorpayInstance, { isRazorpayConfigured } from "../Utils/razorpay.js";
@@ -11,10 +12,13 @@ import { sendEmail } from "../Utils/sendEmail.js";
 import { enqueueOrderInvoice } from "../Utils/invoiceQueue.js";
 import { withTransaction } from "../Utils/withTransaction.js";
 import {
+  allocateCouponDiscountAcrossLines,
   calculateCouponDiscount,
+  calculateEligibleSubtotal,
   calculateOrderCharges,
   getActivePricingSettings,
   getPricingConfig,
+  roundCurrency,
 } from "../Utils/pricingConfig.js";
 import {
   recordInventoryTransaction,
@@ -183,6 +187,7 @@ const reserveVariantStock = async ({
     productCategory: prod.category,
     productName: prod.name,
     productImage: firstImage,
+    taxRuleId: prod.taxRuleId ? String(prod.taxRuleId) : null,
     variantId: variantObj._id,
     sku: variantObj.sku,
     unitPrice: Number(variantObj.price),
@@ -287,22 +292,30 @@ const reserveCouponUsage = async ({
 
     // Concurrent same-user race guard when running without multi-document transactions
     if (!session) {
-      const postCount = await CouponUsage.countDocuments({
+      const activeUsages = await CouponUsage.find({
         couponId: offerDoc._id,
         userId,
         status: { $in: ["reserved", "consumed"] },
-      });
-      if (postCount > maxPerUser) {
-        await CouponUsage.findByIdAndDelete(usageDoc._id).catch(() => {});
-        await Offer.findOneAndUpdate(
-          { _id: offerDoc._id, reserved_count: { $gt: 0 } },
-          { $inc: { reserved_count: -1 } }
-        ).catch(() => {});
-        throw new CheckoutHttpError(
-          400,
-          `Coupon "${offerDoc.couponcode}" per-customer limit (${maxPerUser}) reached`,
-          "COUPON_USER_LIMIT"
+      })
+        .sort({ createdAt: 1, _id: 1 })
+        .select("_id")
+        .lean();
+      if (activeUsages.length > maxPerUser) {
+        const allowedIds = new Set(
+          activeUsages.slice(0, maxPerUser).map((doc) => String(doc._id))
         );
+        if (!allowedIds.has(String(usageDoc._id))) {
+          await CouponUsage.findByIdAndDelete(usageDoc._id).catch(() => {});
+          await Offer.findOneAndUpdate(
+            { _id: offerDoc._id, reserved_count: { $gt: 0 } },
+            { $inc: { reserved_count: -1 } }
+          ).catch(() => {});
+          throw new CheckoutHttpError(
+            400,
+            `Coupon "${offerDoc.couponcode}" per-customer limit (${maxPerUser}) reached`,
+            "COUPON_USER_LIMIT"
+          );
+        }
       }
     }
   } catch (err) {
@@ -348,6 +361,41 @@ export const checkoutOrder = async (req, res) => {
       isAdmin && isValidObjectId(String(body.user || ""))
         ? String(body.user)
         : req.user.id.toString();
+
+    // Reject client-supplied tax/shipping/discount/total overrides (backend is sole pricing authority)
+    const FORBIDDEN_PRICING_FIELDS = [
+      "taxRate",
+      "tax_rate",
+      "taxAmount",
+      "tax_amount",
+      "taxRuleId",
+      "shippingAmount",
+      "shipping_amount",
+      "discount",
+      "discountAmount",
+      "couponDiscount",
+      "totalAmount",
+      "total_amount",
+    ];
+    if (!isAdmin) {
+      const topForbidden = FORBIDDEN_PRICING_FIELDS.find((k) => body[k] !== undefined);
+      const itemForbidden = Array.isArray(rawItems)
+        ? rawItems.some(
+            (entry) =>
+              entry &&
+              typeof entry === "object" &&
+              FORBIDDEN_PRICING_FIELDS.some((k) => entry[k] !== undefined)
+          )
+        : false;
+      if (topForbidden || itemForbidden) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Client checkout payload cannot specify taxRate, taxAmount, taxRuleId, shippingAmount, discountAmount, or totalAmount",
+          code: "CLIENT_PRICING_FORBIDDEN",
+        });
+      }
+    }
 
     if (!Array.isArray(rawItems) || rawItems.length === 0) {
       return res.status(400).json({
@@ -503,7 +551,7 @@ export const checkoutOrder = async (req, res) => {
 
           // Reserve stock and calculate authoritative subtotal
           let subtotal = 0;
-          const reservedLines = [];
+          let reservedLines = [];
           for (const line of normalizedItems) {
             const reserved = await reserveVariantStock({
               ...line,
@@ -516,7 +564,7 @@ export const checkoutOrder = async (req, res) => {
             subtotal += reserved.unitPrice * reserved.quantity;
             reservedLines.push(reserved);
           }
-          subtotal = Number(subtotal.toFixed(2));
+          subtotal = roundCurrency(subtotal);
 
           // Resolve coupons (either order-level couponCode/offer OR per-item couponCode)
           let totalDiscount = 0;
@@ -537,26 +585,18 @@ export const checkoutOrder = async (req, res) => {
               reservedCouponEntries,
             });
 
-            // Compute eligible subtotal based on coupon scope (product / category / store-wide)
-            let eligibleSubtotal = subtotal;
-            if (offerDoc.product || offerDoc.category) {
-              eligibleSubtotal = reservedLines.reduce((sum, l) => {
-                const matchProd =
-                  !offerDoc.product || String(l.productId) === String(offerDoc.product);
-                const matchCat =
-                  !offerDoc.category ||
-                  Boolean(offerDoc.product) ||
-                  String(l.productCategory || "") === String(offerDoc.category);
-                return matchProd && matchCat ? sum + l.unitPrice * l.quantity : sum;
-              }, 0);
-              eligibleSubtotal = Number(eligibleSubtotal.toFixed(2));
-              if (eligibleSubtotal <= 0) {
-                throw new CheckoutHttpError(
-                  400,
-                  `Coupon "${offerDoc.couponcode}" does not apply to items in your cart`,
-                  "COUPON_NOT_APPLICABLE"
-                );
-              }
+            // Compute eligible lines and eligible subtotal based on coupon scope (product / category / store-wide)
+            const { eligibleIndices, eligibleSubtotal } = calculateEligibleSubtotal(
+              reservedLines,
+              offerDoc
+            );
+
+            if ((offerDoc.product || offerDoc.category) && eligibleSubtotal <= 0) {
+              throw new CheckoutHttpError(
+                400,
+                `Coupon "${offerDoc.couponcode}" does not apply to items in your cart`,
+                "COUPON_NOT_APPLICABLE"
+              );
             }
 
             if (offerDoc.min_order_amount && eligibleSubtotal < offerDoc.min_order_amount) {
@@ -568,52 +608,78 @@ export const checkoutOrder = async (req, res) => {
             }
 
             totalDiscount = calculateCouponDiscount(offerDoc, eligibleSubtotal);
+            reservedLines = allocateCouponDiscountAcrossLines(
+              reservedLines,
+              eligibleIndices,
+              totalDiscount
+            );
 
             resolvedOfferId = offerDoc._id;
             resolvedCouponCode = offerDoc.couponcode;
           } else {
-            const couponCache = new Map();
-            for (const line of reservedLines) {
-              if (!line.requestedCouponCode) continue;
-              const cacheKey = line.requestedCouponCode.toLowerCase();
-              let offerDoc = couponCache.get(cacheKey);
-              if (!offerDoc) {
-                offerDoc = await reserveCouponUsage({
-                  offerQuery: {
-                    couponcode: {
-                      $regex: `^${escapeRegex(line.requestedCouponCode)}$`,
-                      $options: "i",
-                    },
-                  },
-                  couponLabel: line.requestedCouponCode,
-                  userId: ownerId,
-                  orderId: createdOrderId,
-                  session,
-                  reservedCouponEntries,
+            // Group lines sharing the same coupon code so min_order_amount and flat discounts
+            // evaluate once across that coupon's combined eligible lines and allocate proportionally.
+            const groupedByCoupon = new Map();
+            reservedLines.forEach((line, idx) => {
+              if (!line.requestedCouponCode) return;
+              const cacheKey = line.requestedCouponCode.trim().toLowerCase();
+              if (!cacheKey) return;
+              if (!groupedByCoupon.has(cacheKey)) {
+                groupedByCoupon.set(cacheKey, {
+                  rawCode: line.requestedCouponCode.trim(),
+                  lineIndices: [],
                 });
-                couponCache.set(cacheKey, offerDoc);
-                if (!resolvedOfferId) {
-                  resolvedOfferId = offerDoc._id;
-                  resolvedCouponCode = offerDoc.couponcode;
+              }
+              groupedByCoupon.get(cacheKey).lineIndices.push(idx);
+            });
+
+            for (const { rawCode, lineIndices } of groupedByCoupon.values()) {
+              const offerDoc = await reserveCouponUsage({
+                offerQuery: {
+                  couponcode: {
+                    $regex: `^${escapeRegex(rawCode)}$`,
+                    $options: "i",
+                  },
+                },
+                couponLabel: rawCode,
+                userId: ownerId,
+                orderId: createdOrderId,
+                session,
+                reservedCouponEntries,
+              });
+
+              if (!resolvedOfferId) {
+                resolvedOfferId = offerDoc._id;
+                resolvedCouponCode = offerDoc.couponcode;
+              }
+
+              // Validate every line carrying this coupon actually matches the coupon's scope
+              for (const lineIdx of lineIndices) {
+                const line = reservedLines[lineIdx];
+                const matchProd =
+                  !offerDoc.product || String(line.productId) === String(offerDoc.product);
+                const matchCat =
+                  !offerDoc.category ||
+                  Boolean(offerDoc.product) ||
+                  String(line.productCategory || "") === String(offerDoc.category);
+
+                if (!matchProd || !matchCat) {
+                  throw new CheckoutHttpError(
+                    400,
+                    `Coupon "${rawCode}" does not apply to item "${line.productName}"`,
+                    "COUPON_NOT_APPLICABLE"
+                  );
                 }
               }
 
-              const lineTotal = Number((line.unitPrice * line.quantity).toFixed(2));
-              const matchProd =
-                !offerDoc.product || String(line.productId) === String(offerDoc.product);
-              const matchCat =
-                !offerDoc.category ||
-                Boolean(offerDoc.product) ||
-                String(line.productCategory || "") === String(offerDoc.category);
+              const eligibleSubtotal = roundCurrency(
+                lineIndices.reduce((sum, idx) => {
+                  const l = reservedLines[idx];
+                  return sum + Number(l.unitPrice || 0) * Number(l.quantity || 0);
+                }, 0)
+              );
 
-              if (!matchProd || !matchCat) {
-                throw new CheckoutHttpError(
-                  400,
-                  `Coupon "${line.requestedCouponCode}" does not apply to item "${line.productName}"`,
-                  "COUPON_NOT_APPLICABLE"
-                );
-              }
-              if (offerDoc.min_order_amount && lineTotal < offerDoc.min_order_amount) {
+              if (offerDoc.min_order_amount && eligibleSubtotal < offerDoc.min_order_amount) {
                 throw new CheckoutHttpError(
                   400,
                   `Minimum amount Rs. ${offerDoc.min_order_amount} required for coupon "${offerDoc.couponcode}"`,
@@ -621,31 +687,69 @@ export const checkoutOrder = async (req, res) => {
                 );
               }
 
-              const lineDiscount = calculateCouponDiscount(offerDoc, lineTotal);
-              line.itemDiscount = lineDiscount;
-              totalDiscount += lineDiscount;
+              const groupDiscount = calculateCouponDiscount(offerDoc, eligibleSubtotal);
+              reservedLines = allocateCouponDiscountAcrossLines(
+                reservedLines,
+                lineIndices,
+                groupDiscount
+              );
+              totalDiscount += groupDiscount;
             }
           }
 
-          totalDiscount = Number(Math.min(totalDiscount, subtotal).toFixed(2));
-          const discountedSubtotal = Number(Math.max(0, subtotal - totalDiscount).toFixed(2));
-          const charges = calculateOrderCharges(discountedSubtotal, activePricingSettings);
+          totalDiscount = roundCurrency(Math.min(totalDiscount, subtotal));
+          const discountedSubtotal = roundCurrency(Math.max(0, subtotal - totalDiscount));
+
+          // Load product-level tax rules referenced by checkout items in one batch query
+          const productTaxRuleIds = Array.from(
+            new Set(reservedLines.map((l) => l.taxRuleId).filter(Boolean))
+          );
+          const taxRulesList =
+            productTaxRuleIds.length > 0
+              ? await TaxRule.find({ _id: { $in: productTaxRuleIds } }).lean()
+              : [];
+          const taxRulesByMap = new Map(
+            (taxRulesList || []).map((rule) => [String(rule._id), rule])
+          );
+
+          const charges = calculateOrderCharges(
+            {
+              lines: reservedLines.map((l) => ({
+                ...l,
+                productTaxRuleId: l.taxRuleId || null,
+                taxRule: l.taxRuleId ? taxRulesByMap.get(String(l.taxRuleId)) || null : null,
+              })),
+              discountedSubtotal,
+              taxRulesById: taxRulesByMap,
+              now,
+            },
+            activePricingSettings
+          );
 
           // Create OrderItem snapshots linked directly to createdOrderId
-          const orderItemDocs = reservedLines.map((l) => ({
-            order: createdOrderId,
-            product: l.productId,
-            variant: l.variantId,
-            productName: l.productName,
-            productImage: l.productImage,
-            sku: l.sku,
-            quantity: l.quantity,
-            price: l.unitPrice,
-            color: l.color,
-            size: l.size,
-            appliedCoupon: l.requestedCouponCode || resolvedCouponCode || null,
-            discount: l.itemDiscount || 0,
-          }));
+          const orderItemDocs = reservedLines.map((l, idx) => {
+            const lineTax = charges.lineDetails[idx] || {};
+            return {
+              order: createdOrderId,
+              product: l.productId,
+              variant: l.variantId,
+              productName: l.productName,
+              productImage: l.productImage,
+              sku: l.sku,
+              quantity: l.quantity,
+              price: l.unitPrice,
+              color: l.color,
+              size: l.size,
+              appliedCoupon: l.requestedCouponCode || resolvedCouponCode || null,
+              discount: lineTax.lineDiscount ?? l.itemDiscount ?? 0,
+              taxRuleIdSnapshot: lineTax.taxRuleIdSnapshot || null,
+              taxRuleNameSnapshot: lineTax.taxRuleNameSnapshot || null,
+              taxRuleCodeSnapshot: lineTax.taxRuleCodeSnapshot || null,
+              hsnCodeSnapshot: lineTax.hsnCodeSnapshot ?? null,
+              taxRateSnapshot: Number(lineTax.taxRateSnapshot || 0),
+              taxAmount: Number(lineTax.taxAmount || 0),
+            };
+          });
 
           const createdItems = await OrderItem.create(
             orderItemDocs,
@@ -663,7 +767,10 @@ export const checkoutOrder = async (req, res) => {
           orderShell.couponCode = resolvedCouponCode;
           await orderShell.save({ session: session || undefined });
 
-          return orderShell._id;
+          return {
+            orderId: orderShell._id,
+            taxSummary: charges.taxSummary,
+          };
         } catch (err) {
           await rollbackNonTransactional();
           throw err;
@@ -672,7 +779,7 @@ export const checkoutOrder = async (req, res) => {
       { requestId: req.requestId }
     );
 
-    const fullOrder = await Order.findById(createdOrder)
+    const fullOrder = await Order.findById(createdOrder.orderId)
       .populate("user", "firstName lastName email")
       .populate("address")
       .populate({
@@ -686,6 +793,7 @@ export const checkoutOrder = async (req, res) => {
       success: true,
       message: "Order created and inventory reserved",
       order: enriched,
+      taxSummary: createdOrder.taxSummary || [],
     });
   } catch (error) {
     if (error instanceof CheckoutHttpError) {
@@ -946,6 +1054,46 @@ export const cancelOrder = async (req, res) => {
     }
 
     const now = new Date();
+    const claimedOrder = await Order.findOneAndUpdate(
+      { _id: order._id, status: { $in: ["pending_payment", "pending"] } },
+      {
+        $set: {
+          status: "cancelled",
+          cancelledAt: now,
+          cancelReason: reason,
+          stockReserved: false,
+          ...(order.stockReserved && !order.stockReleasedAt ? { stockReleasedAt: now } : {}),
+          "statusDates.cancelled": now,
+        },
+        $push: {
+          statusHistory: {
+            status: "cancelled",
+            shipmentStatus: order.shipmentStatus,
+            note: reason,
+            changedBy: req.user._id,
+            timestamp: now,
+          },
+        },
+      },
+      { new: true }
+    );
+
+    if (!claimedOrder) {
+      const latest = await Order.findById(order._id);
+      if (latest && ["cancelled", "expired", "refunded"].includes(latest.status)) {
+        return res.json({
+          success: true,
+          alreadyCancelled: true,
+          message: `Order is already ${latest.status}`,
+          order: latest,
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        message: `Order cannot be cancelled in status "${latest?.status || "unknown"}"`,
+      });
+    }
+
     if (order.stockReserved && !order.stockReleasedAt) {
       await restoreOrderItemsInventory(order, {
         type: "ORDER_RELEASED",
@@ -953,8 +1101,6 @@ export const cancelOrder = async (req, res) => {
         createdBy: req.user._id,
         couponStatus: "released",
       });
-      order.stockReserved = false;
-      order.stockReleasedAt = now;
     } else {
       await releaseReservedCouponsForOrder(order._id, {
         couponStatus: "released",
@@ -966,20 +1112,7 @@ export const cancelOrder = async (req, res) => {
       await Payment.findByIdAndUpdate(order.payment._id, { status: "cancelled" });
     }
 
-    order.status = "cancelled";
-    order.cancelledAt = now;
-    order.cancelReason = reason;
-    order.statusDates.set("cancelled", now);
-    order.statusHistory.push({
-      status: "cancelled",
-      shipmentStatus: order.shipmentStatus,
-      note: reason,
-      changedBy: req.user._id,
-      timestamp: now,
-    });
-    await order.save();
-
-    res.json({ success: true, message: "Order cancelled and stock released", order });
+    res.json({ success: true, message: "Order cancelled and stock released", order: claimedOrder });
   } catch (error) {
     return handleControllerError(res, error, "Cancel Order Error");
   }
@@ -1155,10 +1288,10 @@ export const getAllOrders = async (req, res) => {
   }
 };
 
-// Confirm order payment, consume coupon usage & enqueue async invoice email (Idempotent)
+// Confirm order payment, consume coupon usage & enqueue async invoice email (Idempotent & Atomic)
 export const confirmOrderPayment = async (orderId, { changedBy = null } = {}) => {
   try {
-    const order = await Order.findById(orderId)
+    const initialOrder = await Order.findById(orderId)
       .populate("user", "firstName lastName email")
       .populate("address")
       .populate({
@@ -1166,80 +1299,138 @@ export const confirmOrderPayment = async (orderId, { changedBy = null } = {}) =>
         populate: { path: "product", select: "name price" },
       });
 
-    if (!order) {
+    if (!initialOrder) {
       return { success: false, statusCode: 404, message: "Order not found" };
     }
 
-    if (!order.user) {
+    if (!initialOrder.user) {
       return { success: false, statusCode: 400, message: "Order has no assigned user" };
     }
 
-    const effectiveAddress = order.address || order.shippingAddress;
+    const effectiveAddress = initialOrder.address || initialOrder.shippingAddress;
     if (!effectiveAddress) {
       return { success: false, statusCode: 400, message: "Order has no assigned address" };
     }
 
-    if (["confirmed", "processing", "shipped", "delivered"].includes(order.status)) {
+    if (["confirmed", "processing", "shipped", "delivered"].includes(initialOrder.status)) {
       return {
         success: true,
         alreadyConfirmed: true,
         message: "Order already confirmed",
-        order,
+        order: initialOrder,
       };
     }
 
-    if (["cancelled", "refunded", "partially_refunded", "expired", "returned"].includes(order.status)) {
+    if (
+      ["cancelled", "refunded", "partially_refunded", "expired", "returned"].includes(
+        initialOrder.status
+      )
+    ) {
       return {
         success: false,
         statusCode: 400,
-        message: `Cannot confirm a ${order.status} order`,
+        message: `Cannot confirm a ${initialOrder.status} order`,
       };
     }
 
     const now = new Date();
-    order.status = "confirmed";
-    order.paidAt = order.paidAt || now;
-    order.reservationExpiresAt = null;
-    order.statusDates.set("confirmed", now);
-    order.statusHistory.push({
-      status: "confirmed",
-      shipmentStatus: order.shipmentStatus,
-      note: "Payment confirmed",
-      changedBy,
-      timestamp: now,
-    });
-    await order.save();
-
-    // Permanently consume reserved coupons and increment Offer.used_count
-    const reservedUsages = await CouponUsage.find({
-      orderId: order._id,
-      status: "reserved",
-    });
-    for (const usage of reservedUsages) {
-      const updatedUsage = await CouponUsage.findOneAndUpdate(
-        { _id: usage._id, status: "reserved" },
-        { $set: { status: "consumed", usedAt: now } },
-        { new: true }
+    const txOutcome = await withTransaction(async (session) => {
+      const claimedOrder = await Order.findOneAndUpdate(
+        { _id: orderId, status: { $in: ["pending_payment", "pending"] } },
+        {
+          $set: {
+            status: "confirmed",
+            paidAt: initialOrder.paidAt || now,
+            reservationExpiresAt: null,
+            "statusDates.confirmed": now,
+          },
+          $push: {
+            statusHistory: {
+              status: "confirmed",
+              shipmentStatus: initialOrder.shipmentStatus || "pending",
+              note: "Payment confirmed",
+              changedBy,
+              timestamp: now,
+            },
+          },
+        },
+        { new: true, session: session || undefined }
       );
-      if (updatedUsage && usage.couponId) {
-        const decremented = await Offer.findOneAndUpdate(
-          { _id: usage.couponId, reserved_count: { $gt: 0 } },
-          { $inc: { used_count: 1, reserved_count: -1 } }
+
+      if (!claimedOrder) {
+        return { claimed: false };
+      }
+
+      // Permanently consume reserved coupons and move Offer reserved_count -> used_count
+      const reservedUsages = await CouponUsage.find({
+        orderId: claimedOrder._id,
+        status: "reserved",
+      }).session(session || null);
+
+      for (const usage of reservedUsages) {
+        const updatedUsage = await CouponUsage.findOneAndUpdate(
+          { _id: usage._id, status: "reserved" },
+          { $set: { status: "consumed", usedAt: now } },
+          { new: true, session: session || undefined }
         );
-        if (!decremented) {
-          await Offer.findByIdAndUpdate(usage.couponId, { $inc: { used_count: 1 } });
+        if (updatedUsage && usage.couponId) {
+          const decremented = await Offer.findOneAndUpdate(
+            { _id: usage.couponId, reserved_count: { $gt: 0 } },
+            { $inc: { used_count: 1, reserved_count: -1 } },
+            { session: session || undefined }
+          );
+          if (!decremented) {
+            await Offer.findByIdAndUpdate(
+              usage.couponId,
+              { $inc: { used_count: 1 } },
+              { session: session || undefined }
+            );
+          }
         }
       }
+
+      return { claimed: true };
+    });
+
+    if (!txOutcome.claimed) {
+      const latestOrder = await Order.findById(orderId)
+        .populate("user", "firstName lastName email")
+        .populate("address")
+        .populate({
+          path: "orderItems",
+          populate: { path: "product", select: "name price" },
+        });
+      if (latestOrder && ["confirmed", "processing", "shipped", "delivered"].includes(latestOrder.status)) {
+        return {
+          success: true,
+          alreadyConfirmed: true,
+          message: "Order already confirmed",
+          order: latestOrder,
+        };
+      }
+      return {
+        success: false,
+        statusCode: 400,
+        message: `Cannot confirm a ${latestOrder?.status || "non-pending"} order`,
+      };
     }
 
+    const populatedConfirmed = await Order.findById(orderId)
+      .populate("user", "firstName lastName email")
+      .populate("address")
+      .populate({
+        path: "orderItems",
+        populate: { path: "product", select: "name price" },
+      });
+
     // Dispatch invoice generation + SMTP delivery asynchronously
-    enqueueOrderInvoice(order._id);
+    enqueueOrderInvoice(orderId);
 
     return {
       success: true,
       invoiceQueued: true,
       message: "Order confirmed successfully.",
-      order,
+      order: populatedConfirmed || initialOrder,
     };
   } catch (error) {
     logger.error("Confirm Order Error", {

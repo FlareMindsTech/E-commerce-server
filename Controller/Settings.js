@@ -1,6 +1,7 @@
 import StoreSettings from "../Models/StoreSettings.js";
-import { getActivePricingSettings } from "../Utils/pricingConfig.js";
-import { handleControllerError } from "../Utils/validation.js";
+import TaxRule from "../Models/TaxRule.js";
+import { getActivePricingSettings, isTaxRuleUsable } from "../Utils/pricingConfig.js";
+import { isValidObjectId, handleControllerError } from "../Utils/validation.js";
 
 const parseStrictBoolean = (value) => {
   if (typeof value === "boolean") return { valid: true, value };
@@ -15,24 +16,55 @@ const parseBoundedNumber = (value, { min = 0, max = Infinity } = {}) => {
   if (!Number.isFinite(num) || num < min || num > max) {
     return { valid: false, value: null };
   }
-  return { valid: true, value: Number(num.toFixed(2)) };
+  return { valid: true, value: Math.round((num + Number.EPSILON) * 100) / 100 };
+};
+
+const formatRuleSummary = (rule) => {
+  if (!rule) return null;
+  return {
+    _id: rule._id,
+    name: rule.name,
+    code: rule.code,
+    hsnCode: rule.hsnCode || "",
+    rate: Number(rule.rate || 0),
+    isActive: Boolean(rule.isActive),
+    effectiveFrom: rule.effectiveFrom || null,
+    effectiveTo: rule.effectiveTo || null,
+  };
 };
 
 /**
- * Public / Customer Read-Only Pricing Settings
+ * Public / Admin Pricing Settings
  * GET /api/settings/pricing
  */
-export const getPricingSettings = async (_req, res) => {
+export const getPricingSettings = async (req, res) => {
   try {
     const settings = await getActivePricingSettings();
+    const callerRole = (req.user?.role || "").toLowerCase();
+    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+
+    const basePayload = {
+      taxEnabled: Boolean(settings.taxEnabled),
+      shippingFee: Number(settings.shippingFee || 0),
+      freeShippingThreshold: Number(settings.freeShippingThreshold || 0),
+      taxMode: "per_product",
+    };
+
+    if (isAdmin) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          ...basePayload,
+          defaultTaxRuleId: settings.defaultTaxRuleId || null,
+          defaultTaxRule: formatRuleSummary(settings.defaultTaxRule),
+          legacyTaxRate: Number(settings.legacyTaxRate || 0),
+        },
+      });
+    }
+
     return res.status(200).json({
       success: true,
-      data: {
-        taxEnabled: Boolean(settings.taxEnabled),
-        taxRate: Number(settings.taxRate || 0),
-        shippingFee: Number(settings.shippingFee || 0),
-        freeShippingThreshold: Number(settings.freeShippingThreshold || 0),
-      },
+      data: basePayload,
     });
   } catch (error) {
     return handleControllerError(res, error, "Get Pricing Settings Error");
@@ -40,7 +72,7 @@ export const getPricingSettings = async (_req, res) => {
 };
 
 /**
- * Admin: Update Pricing Settings (Tax & Shipping)
+ * Admin: Update Pricing Settings (Shipping & Tax)
  * PUT /api/settings/pricing
  */
 export const updatePricingSettings = async (req, res) => {
@@ -61,12 +93,51 @@ export const updatePricingSettings = async (req, res) => {
       });
     }
 
-    const parsedTaxRate = parseBoundedNumber(body.taxRate, { min: 0, max: 100 });
-    if (!parsedTaxRate.valid) {
-      return res.status(400).json({
-        success: false,
-        message: "taxRate must be a valid number between 0 and 100",
-      });
+    let resolvedDefaultTaxRuleId = null;
+    let resolvedDefaultTaxRule = null;
+
+    if (body.defaultTaxRuleId !== undefined && body.defaultTaxRuleId !== null && body.defaultTaxRuleId !== "") {
+      const rawId = String(body.defaultTaxRuleId).trim();
+      if (!isValidObjectId(rawId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid defaultTaxRuleId",
+        });
+      }
+      const rule = await TaxRule.findById(rawId).lean();
+      if (!rule) {
+        return res.status(404).json({
+          success: false,
+          message: "Selected Default Tax Rule was not found",
+        });
+      }
+      if (!rule.isActive) {
+        return res.status(400).json({
+          success: false,
+          message: "Selected Default Tax Rule is inactive. Please select an active Tax Rule.",
+        });
+      }
+      if (parsedTaxEnabled.value && !isTaxRuleUsable(rule)) {
+        return res.status(400).json({
+          success: false,
+          message: "Selected Default Tax Rule is outside its effective date window.",
+        });
+      }
+      resolvedDefaultTaxRuleId = rule._id;
+      resolvedDefaultTaxRule = rule;
+    }
+
+    // Legacy taxRate optional for backward compatibility; cleared when defaultTaxRuleId is configured
+    let legacyTaxRateToSave = 0;
+    if (!resolvedDefaultTaxRuleId && body.taxRate !== undefined) {
+      const parsedLegacyRate = parseBoundedNumber(body.taxRate, { min: 0, max: 100 });
+      if (!parsedLegacyRate.valid) {
+        return res.status(400).json({
+          success: false,
+          message: "taxRate must be a valid number between 0 and 100",
+        });
+      }
+      legacyTaxRateToSave = parsedLegacyRate.value;
     }
 
     const parsedShippingFee = parseBoundedNumber(body.shippingFee, { min: 0 });
@@ -91,7 +162,8 @@ export const updatePricingSettings = async (req, res) => {
         $set: {
           key: "pricing",
           taxEnabled: parsedTaxEnabled.value,
-          taxRate: parsedTaxRate.value,
+          defaultTaxRuleId: resolvedDefaultTaxRuleId,
+          taxRate: legacyTaxRateToSave,
           shippingFee: parsedShippingFee.value,
           freeShippingThreshold: parsedFreeThreshold.value,
           updatedBy: req.user?._id || req.user?.id || null,
@@ -105,9 +177,12 @@ export const updatePricingSettings = async (req, res) => {
       message: "Shipping & Tax settings updated successfully",
       data: {
         taxEnabled: Boolean(updated.taxEnabled),
-        taxRate: Number(updated.taxRate || 0),
+        defaultTaxRuleId: updated.defaultTaxRuleId ? String(updated.defaultTaxRuleId) : null,
+        defaultTaxRule: formatRuleSummary(resolvedDefaultTaxRule),
+        legacyTaxRate: Number(updated.taxRate || 0),
         shippingFee: Number(updated.shippingFee || 0),
         freeShippingThreshold: Number(updated.freeShippingThreshold || 0),
+        taxMode: "per_product",
       },
     });
   } catch (error) {

@@ -1,11 +1,22 @@
 import mongoose from "mongoose";
 
+export const ADDRESS_TYPES = ["Home", "Friends", "Work", "Other"];
+
 const addressSchema = new mongoose.Schema(
   {
     user_id: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
+    },
+    addressType: {
+      type: String,
+      enum: {
+        values: ADDRESS_TYPES,
+        message: "addressType must be one of: Home, Friends, Work, Other",
+      },
+      default: "Other",
+      trim: true,
     },
     street: {
       type: String,

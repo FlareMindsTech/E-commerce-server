@@ -1,4 +1,4 @@
-import Address from "../Models/Address.js";
+import Address, { ADDRESS_TYPES } from "../Models/Address.js";
 import User from "../Models/User.js";
 import {
   isValidObjectId,
@@ -7,11 +7,44 @@ import {
   handleControllerError,
 } from "../Utils/validation.js";
 
+const validateAddressType = (rawValue, { allowOmitted = true } = {}) => {
+  if (rawValue === undefined || rawValue === null) {
+    return allowOmitted
+      ? { valid: true, omitted: true, value: "Other" }
+      : { valid: false };
+  }
+  if (typeof rawValue !== "string") {
+    return { valid: false };
+  }
+  const trimmed = rawValue.trim();
+  if (!ADDRESS_TYPES.includes(trimmed)) {
+    return { valid: false };
+  }
+  return { valid: true, omitted: false, value: trimmed };
+};
+
+const normalizeAddressForResponse = (doc) => {
+  if (!doc) return doc;
+  const plain = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
+  const rawType = typeof plain.addressType === "string" ? plain.addressType.trim() : "";
+  plain.addressType = ADDRESS_TYPES.includes(rawType) ? rawType : "Other";
+  return plain;
+};
+
 // -------------------- CREATE ADDRESS --------------------
 export const createAddress = async (req, res) => {
   try {
-    const { user_id, street, city, state, pincode, country, phone, is_default } =
-      req.body || {};
+    const {
+      user_id,
+      street,
+      city,
+      state,
+      pincode,
+      country,
+      phone,
+      is_default,
+      addressType,
+    } = req.body || {};
 
     const callerRole = (req.user.role || "").toLowerCase();
     const isAdmin = callerRole === "admin" || callerRole === "super admin";
@@ -27,6 +60,13 @@ export const createAddress = async (req, res) => {
         .json({ message: "Users can only create their own addresses" });
     }
 
+    const typeCheck = validateAddressType(addressType, { allowOmitted: true });
+    if (!typeCheck.valid) {
+      return res.status(400).json({
+        message: "Invalid addressType. Allowed values: Home, Friends, Work, Other",
+      });
+    }
+
     const user = await User.findById(targetUserId);
     if (!user) return res.status(404).json({ message: "User not found" });
 
@@ -36,6 +76,7 @@ export const createAddress = async (req, res) => {
 
     const address = await Address.create({
       user_id: targetUserId,
+      addressType: typeCheck.value,
       street,
       city,
       state,
@@ -45,7 +86,10 @@ export const createAddress = async (req, res) => {
       is_default: Boolean(is_default),
     });
 
-    res.status(201).json({ message: "Address created successfully", address });
+    res.status(201).json({
+      message: "Address created successfully",
+      address: normalizeAddressForResponse(address),
+    });
   } catch (error) {
     return handleControllerError(res, error, "Create Address Error");
   }
@@ -92,7 +136,7 @@ export const getAllAddresses = async (req, res) => {
       total,
       page,
       pages: Math.max(1, Math.ceil(total / limit)),
-      data: addresses,
+      data: addresses.map(normalizeAddressForResponse),
     });
   } catch (error) {
     return handleControllerError(res, error, "Get All Addresses Error");
@@ -141,7 +185,7 @@ export const getUserAddresses = async (req, res) => {
       total,
       page,
       pages: Math.max(1, Math.ceil(total / limit)),
-      data: addresses,
+      data: addresses.map(normalizeAddressForResponse),
     });
   } catch (error) {
     return handleControllerError(res, error, "Get User Addresses Error");
@@ -155,7 +199,8 @@ export const updateAddress = async (req, res) => {
       return res.status(400).json({ message: "Invalid address ID" });
     }
 
-    const { street, city, state, pincode, country, phone, is_default } = req.body || {};
+    const { street, city, state, pincode, country, phone, is_default, addressType } =
+      req.body || {};
     const address = await Address.findById(req.params.id);
 
     if (!address) return res.status(404).json({ message: "Address not found" });
@@ -166,6 +211,18 @@ export const updateAddress = async (req, res) => {
       req.user.id.toString() !== address.user_id.toString()
     ) {
       return res.status(403).json({ message: "Access denied" });
+    }
+
+    if (addressType !== undefined) {
+      const typeCheck = validateAddressType(addressType, { allowOmitted: false });
+      if (!typeCheck.valid) {
+        return res.status(400).json({
+          message: "Invalid addressType. Allowed values: Home, Friends, Work, Other",
+        });
+      }
+      address.addressType = typeCheck.value;
+    } else if (!ADDRESS_TYPES.includes(address.addressType)) {
+      address.addressType = "Other";
     }
 
     if (is_default) {
@@ -182,7 +239,10 @@ export const updateAddress = async (req, res) => {
 
     await address.save();
 
-    res.json({ message: "Address updated successfully", address });
+    res.json({
+      message: "Address updated successfully",
+      address: normalizeAddressForResponse(address),
+    });
   } catch (error) {
     return handleControllerError(res, error, "Update Address Error");
   }

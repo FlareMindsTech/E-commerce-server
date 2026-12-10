@@ -503,34 +503,48 @@ export const razorpayWebhook = async (req, res) => {
         }
       );
 
-      if (
-        payment.order &&
-        ["pending_payment", "pending"].includes(payment.order.status) &&
-        payment.order.stockReserved &&
-        !payment.order.stockReleasedAt
+      const now = new Date();
+      const orderDoc = payment.order?._id ? await Order.findById(payment.order._id) : null;
+      const hasValidReservationWindow = Boolean(
+        orderDoc &&
+          ["pending_payment", "pending"].includes(orderDoc.status) &&
+          orderDoc.reservationExpiresAt &&
+          new Date(orderDoc.reservationExpiresAt) > now
+      );
+
+      if (hasValidReservationWindow) {
+        // Keep stock & coupon reserved until reservationExpiresAt so the customer can retry payment
+        orderDoc.statusHistory.push({
+          status: orderDoc.status,
+          shipmentStatus: orderDoc.shipmentStatus,
+          note: "Payment attempt failed; reservation retained for retry",
+          timestamp: now,
+        });
+        await orderDoc.save();
+      } else if (
+        orderDoc &&
+        ["pending_payment", "pending"].includes(orderDoc.status) &&
+        orderDoc.stockReserved &&
+        !orderDoc.stockReleasedAt
       ) {
-        const orderDoc = await Order.findById(payment.order._id);
-        if (orderDoc && orderDoc.stockReserved && !orderDoc.stockReleasedAt) {
-          await restoreOrderItemsInventory(orderDoc, {
-            type: "ORDER_RELEASED",
-            reason: "Payment failed via webhook",
-            couponStatus: "released",
-          });
-          const now = new Date();
-          orderDoc.status = "cancelled";
-          orderDoc.stockReserved = false;
-          orderDoc.stockReleasedAt = now;
-          orderDoc.cancelledAt = now;
-          orderDoc.cancelReason = "Payment failed";
-          orderDoc.statusHistory.push({
-            status: "cancelled",
-            shipmentStatus: orderDoc.shipmentStatus,
-            note: "Payment failed; stock & coupon released",
-            timestamp: now,
-          });
-          await orderDoc.save();
-        }
-      } else if (payment.order?._id) {
+        await restoreOrderItemsInventory(orderDoc, {
+          type: "ORDER_RELEASED",
+          reason: "Payment failed after reservation expiry",
+          couponStatus: "released",
+        });
+        orderDoc.status = "cancelled";
+        orderDoc.stockReserved = false;
+        orderDoc.stockReleasedAt = now;
+        orderDoc.cancelledAt = now;
+        orderDoc.cancelReason = "Payment failed";
+        orderDoc.statusHistory.push({
+          status: "cancelled",
+          shipmentStatus: orderDoc.shipmentStatus,
+          note: "Payment failed; stock & coupon released",
+          timestamp: now,
+        });
+        await orderDoc.save();
+      } else if (payment.order?._id && !orderDoc?.status?.match(/^(confirmed|processing|shipped|delivered)$/)) {
         await releaseReservedCouponsForOrder(payment.order._id, {
           couponStatus: "released",
           reason: "Payment failed",

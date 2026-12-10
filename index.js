@@ -25,6 +25,9 @@ import carouselRoutes from "./Routes/Carousel.js";
 import colorRoutes from "./Routes/Color.js";
 import faqRoutes from "./Routes/Faq.js";
 import settingsRoutes from "./Routes/Settings.js";
+import taxRuleRoutes from "./Routes/TaxRule.js";
+import aboutRoutes from "./Routes/About.js";
+import { ensureDefaultTaxRuleFromLegacySettings } from "./Utils/pricingConfig.js";
 import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
 import { startReservationExpiryWorker } from "./Utils/reservationExpiry.js";
@@ -190,6 +193,8 @@ app.use("/api/carousel", carouselRoutes);
 app.use("/api/colors", colorRoutes);
 app.use("/api/faqs", faqRoutes);
 app.use("/api/settings", settingsRoutes);
+app.use("/api/tax-rules", taxRuleRoutes);
+app.use("/api/about", aboutRoutes);
 
 // 404 handler for unknown routes
 app.use((_req, res) => {
@@ -269,6 +274,11 @@ if (isMainModule && process.env.NODE_ENV !== "test") {
         await CouponUsage.collection.dropIndex("couponId_1_userId_1").catch(() => {});
       } catch {
         // Ignore if legacy index does not exist
+      }
+      try {
+        await ensureDefaultTaxRuleFromLegacySettings();
+      } catch (taxMigErr) {
+        logger.error("Failed to migrate legacy tax settings", { error: taxMigErr?.message });
       }
       startReservationExpiryWorker();
     })

@@ -1,8 +1,12 @@
 import Offer from "../Models/Offer.js";
 import Product from "../Models/Product.js";
+import Category from "../Models/Category.js";
 import Order from "../Models/Order.js";
 import CouponUsage from "../Models/CouponUsage.js";
-import { calculateCouponDiscount } from "../Utils/pricingConfig.js";
+import {
+  calculateCouponDiscount,
+  calculateEligibleSubtotal,
+} from "../Utils/pricingConfig.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -19,6 +23,86 @@ const normalizeCouponCode = (raw) => {
 const parseStrictBoolean = (value) => {
   if (typeof value === "boolean") return { valid: true, value };
   return { valid: false, value: null };
+};
+
+const formatOfferWithAvailability = (offerDoc) => {
+  if (!offerDoc) return offerDoc;
+  const obj = typeof offerDoc.toObject === "function" ? offerDoc.toObject() : { ...offerDoc };
+  const usageLimit = Number(obj.usage_limit ?? 0);
+  const usedCount = Number(obj.used_count || 0);
+  const reservedCount = Number(obj.reserved_count || 0);
+  obj.available_count = Math.max(0, usageLimit - usedCount - reservedCount);
+  return obj;
+};
+
+const validateOfferTargetRefs = async ({ applyTo, product, category, existingOffer = null }) => {
+  let targetProduct = existingOffer ? existingOffer.product || null : null;
+  let targetCategory = existingOffer ? existingOffer.category || null : null;
+
+  if (applyTo !== undefined) {
+    const normalizedApplyTo = String(applyTo).trim().toLowerCase();
+    if (!["all", "category", "product"].includes(normalizedApplyTo)) {
+      return { errorStatus: 400, errorMessage: "applyTo must be one of all, category, product" };
+    }
+    if (normalizedApplyTo === "all") {
+      return { product: null, category: null };
+    }
+    if (normalizedApplyTo === "product") {
+      const prodInput = product !== undefined ? product : targetProduct;
+      if (!prodInput || !isValidObjectId(String(prodInput))) {
+        return { errorStatus: 400, errorMessage: "Valid product ID is required for product-scoped coupon" };
+      }
+      const exists = await Product.exists({ _id: prodInput });
+      if (!exists) {
+        return { errorStatus: 404, errorMessage: "Referenced product not found" };
+      }
+      return { product: prodInput, category: null };
+    }
+    const catInput = category !== undefined ? category : targetCategory;
+    if (!catInput || !isValidObjectId(String(catInput))) {
+      return { errorStatus: 400, errorMessage: "Valid category ID is required for category-scoped coupon" };
+    }
+    const exists = await Category.exists({ _id: catInput });
+    if (!exists) {
+      return { errorStatus: 404, errorMessage: "Referenced category not found" };
+    }
+    return { product: null, category: catInput };
+  }
+
+  if (product !== undefined) {
+    if (product === null || product === "") {
+      targetProduct = null;
+    } else {
+      if (!isValidObjectId(String(product))) {
+        return { errorStatus: 400, errorMessage: "Invalid product ID" };
+      }
+      const exists = await Product.exists({ _id: product });
+      if (!exists) {
+        return { errorStatus: 404, errorMessage: "Referenced product not found" };
+      }
+      targetProduct = product;
+      targetCategory = null;
+    }
+  }
+
+  if (category !== undefined) {
+    if (category === null || category === "") {
+      targetCategory = null;
+    } else {
+      if (!isValidObjectId(String(category))) {
+        return { errorStatus: 400, errorMessage: "Invalid category ID" };
+      }
+      const exists = await Category.exists({ _id: category });
+      if (!exists) {
+        return { errorStatus: 404, errorMessage: "Referenced category not found" };
+      }
+      if (!targetProduct) {
+        targetCategory = category;
+      }
+    }
+  }
+
+  return { product: targetProduct, category: targetCategory };
 };
 
 // Create Offer
@@ -102,26 +186,25 @@ export const createOffer = async (req, res) => {
       product: null,
     };
 
-    if (product !== undefined && product !== null && product !== "") {
-      if (!isValidObjectId(String(product))) {
-        return res.status(400).json({ message: "Invalid product ID" });
-      }
-      offerData.product = product;
+    const scopeResult = await validateOfferTargetRefs({
+      applyTo: req.body?.applyTo,
+      product,
+      category,
+    });
+    if (scopeResult.errorMessage) {
+      return res.status(scopeResult.errorStatus).json({ message: scopeResult.errorMessage });
     }
-    if (category !== undefined && category !== null && category !== "") {
-      if (!isValidObjectId(String(category))) {
-        return res.status(400).json({ message: "Invalid category ID" });
-      }
-      if (!offerData.product) {
-        offerData.category = category;
-      }
-    }
+    offerData.product = scopeResult.product;
+    offerData.category = scopeResult.category;
 
     const offer = await Offer.create(offerData);
     await offer.populate("category", "name");
     await offer.populate("product", "name");
 
-    return res.status(201).json({ message: "Offer created successfully", offer });
+    return res.status(201).json({
+      message: "Offer created successfully",
+      offer: formatOfferWithAvailability(offer),
+    });
   } catch (error) {
     return handleControllerError(res, error, "Create Offer Error");
   }
@@ -158,7 +241,7 @@ export const getAllOffers = async (req, res) => {
       .skip(skip)
       .limit(limit);
 
-    res.json(offers);
+    res.json(offers.map(formatOfferWithAvailability));
   } catch (error) {
     return handleControllerError(res, error, "Get All Offers Error");
   }
@@ -174,7 +257,7 @@ export const getOfferById = async (req, res) => {
       .populate("category", "name")
       .populate("product", "name");
     if (!offer) return res.status(404).json({ message: "Offer not found" });
-    res.json(offer);
+    res.json(formatOfferWithAvailability(offer));
   } catch (error) {
     return handleControllerError(res, error, "Get Offer Error");
   }
@@ -267,34 +350,32 @@ export const updateOffer = async (req, res) => {
       existingOffer.expiry_date = parsedExpiry;
     }
 
-    if (req.body?.product !== undefined) {
-      if (req.body.product === null || req.body.product === "") {
-        existingOffer.product = null;
-      } else if (isValidObjectId(String(req.body.product))) {
-        existingOffer.product = req.body.product;
-        existingOffer.category = null;
-      } else {
-        return res.status(400).json({ message: "Invalid product ID" });
+    if (
+      req.body?.applyTo !== undefined ||
+      req.body?.product !== undefined ||
+      req.body?.category !== undefined
+    ) {
+      const scopeResult = await validateOfferTargetRefs({
+        applyTo: req.body?.applyTo,
+        product: req.body?.product,
+        category: req.body?.category,
+        existingOffer,
+      });
+      if (scopeResult.errorMessage) {
+        return res.status(scopeResult.errorStatus).json({ message: scopeResult.errorMessage });
       }
-    }
-
-    if (req.body?.category !== undefined) {
-      if (req.body.category === null || req.body.category === "") {
-        existingOffer.category = null;
-      } else if (isValidObjectId(String(req.body.category))) {
-        if (!existingOffer.product) {
-          existingOffer.category = req.body.category;
-        }
-      } else {
-        return res.status(400).json({ message: "Invalid category ID" });
-      }
+      existingOffer.product = scopeResult.product;
+      existingOffer.category = scopeResult.category;
     }
 
     await existingOffer.save();
     await existingOffer.populate("category", "name");
     await existingOffer.populate("product", "name");
 
-    return res.json({ message: "Offer updated successfully", updatedOffer: existingOffer });
+    return res.json({
+      message: "Offer updated successfully",
+      updatedOffer: formatOfferWithAvailability(existingOffer),
+    });
   } catch (error) {
     return handleControllerError(res, error, "Update Offer Error");
   }
@@ -380,52 +461,121 @@ export const validateOffer = async (req, res) => {
       }
     }
 
-    const { productId, amount } = req.body || {};
-
-    if (productId !== undefined && productId !== null && productId !== "") {
-      if (!isValidObjectId(String(productId))) {
-        return res.status(400).json({ message: "Invalid product ID" });
-      }
-      const offerProdId = offer.product?._id ? offer.product._id.toString() : offer.product ? String(offer.product) : null;
-      const offerCatId = offer.category?._id ? offer.category._id.toString() : offer.category ? String(offer.category) : null;
-
-      if (offerProdId && offerProdId !== String(productId)) {
-        return res
-          .status(400)
-          .json({ message: "This coupon is not applicable to this product" });
-      }
-      if (offerCatId && !offerProdId) {
-        const prod = await Product.findById(productId).select("category").lean();
-        const prodCatId = prod?.category?._id ? prod.category._id.toString() : prod?.category ? String(prod.category) : null;
-        if (!prod || prodCatId !== offerCatId) {
-          return res
-            .status(400)
-            .json({ message: "This coupon is not applicable to this product category" });
-        }
-      }
-    } else if (offer.product || offer.category) {
-      // Scoped coupon cannot be blindly validated without product context when productId omitted unless cart matches on checkout
-    }
+    const { productId, amount, items } = req.body || {};
 
     let discountAmount = 0;
-    if (amount !== undefined && amount !== null && amount !== "") {
-      const orderAmt = Number(amount);
-      if (!Number.isFinite(orderAmt) || orderAmt < 0) {
-        return res.status(400).json({ message: "Invalid order amount" });
-      }
-      if (offer.min_order_amount && orderAmt < offer.min_order_amount) {
-        return res.status(400).json({
-          message: `Minimum amount Rs. ${offer.min_order_amount} required for this coupon`,
+    let eligibleSubtotal = null;
+
+    if (Array.isArray(items) && items.length > 0) {
+      const productIds = items
+        .map((it) => it?.productId)
+        .filter((id) => id && isValidObjectId(String(id)));
+      const dbProducts = await Product.find({ _id: { $in: productIds } })
+        .select("category price variants")
+        .lean();
+      const prodMap = new Map(dbProducts.map((p) => [String(p._id), p]));
+
+      const evaluatedLines = [];
+      for (const item of items) {
+        if (!item?.productId || !isValidObjectId(String(item.productId))) {
+          return res.status(400).json({ message: "Invalid product ID in cart items" });
+        }
+        const qty = Number(item.quantity ?? 1);
+        if (!Number.isInteger(qty) || qty < 1) {
+          return res.status(400).json({ message: "Invalid quantity in cart items" });
+        }
+        const prod = prodMap.get(String(item.productId));
+        if (!prod) {
+          return res.status(404).json({ message: "Referenced product not found" });
+        }
+        let unitPrice = Number(prod.price || 0);
+        if (item.variantId && Array.isArray(prod.variants)) {
+          const variant = prod.variants.find((v) => String(v._id) === String(item.variantId));
+          if (variant) unitPrice = Number(variant.price || 0);
+        } else if (Array.isArray(prod.variants) && prod.variants.length > 0 && !unitPrice) {
+          unitPrice = Number(prod.variants[0].price || 0);
+        }
+        evaluatedLines.push({
+          productId: prod._id,
+          productCategory: prod.category,
+          unitPrice,
+          quantity: qty,
         });
       }
-      discountAmount = calculateCouponDiscount(offer, orderAmt);
+
+      const eligible = calculateEligibleSubtotal(evaluatedLines, offer);
+      eligibleSubtotal = eligible.eligibleSubtotal;
+
+      if ((offer.product || offer.category) && eligibleSubtotal <= 0) {
+        return res
+          .status(400)
+          .json({ message: "This coupon is not applicable to items in your cart" });
+      }
+      if (offer.min_order_amount && eligibleSubtotal < offer.min_order_amount) {
+        return res.status(400).json({
+          message: `Minimum order amount of Rs. ${offer.min_order_amount} required for this coupon`,
+        });
+      }
+      discountAmount = calculateCouponDiscount(offer, eligibleSubtotal);
+    } else {
+      if (productId !== undefined && productId !== null && productId !== "") {
+        if (!isValidObjectId(String(productId))) {
+          return res.status(400).json({ message: "Invalid product ID" });
+        }
+        const offerProdId = offer.product?._id
+          ? offer.product._id.toString()
+          : offer.product
+            ? String(offer.product)
+            : null;
+        const offerCatId = offer.category?._id
+          ? offer.category._id.toString()
+          : offer.category
+            ? String(offer.category)
+            : null;
+
+        if (offerProdId && offerProdId !== String(productId)) {
+          return res
+            .status(400)
+            .json({ message: "This coupon is not applicable to this product" });
+        }
+        if (offerCatId && !offerProdId) {
+          const prod = await Product.findById(productId).select("category").lean();
+          const prodCatId = prod?.category?._id
+            ? prod.category._id.toString()
+            : prod?.category
+              ? String(prod.category)
+              : null;
+          if (!prod || prodCatId !== offerCatId) {
+            return res
+              .status(400)
+              .json({ message: "This coupon is not applicable to this product category" });
+          }
+        }
+      } else if (offer.product || offer.category) {
+        // Scoped coupon cannot be blindly validated without product context when productId omitted unless cart matches on checkout
+      }
+
+      if (amount !== undefined && amount !== null && amount !== "") {
+        const orderAmt = Number(amount);
+        if (!Number.isFinite(orderAmt) || orderAmt < 0) {
+          return res.status(400).json({ message: "Invalid order amount" });
+        }
+        if (offer.min_order_amount && orderAmt < offer.min_order_amount) {
+          return res.status(400).json({
+            message: `Minimum amount Rs. ${offer.min_order_amount} required for this coupon`,
+          });
+        }
+        eligibleSubtotal = orderAmt;
+        discountAmount = calculateCouponDiscount(offer, orderAmt);
+      }
     }
 
     return res.json({
       success: true,
       message: "Coupon is valid",
       discountAmount,
-      offer,
+      ...(eligibleSubtotal !== null ? { eligibleSubtotal } : {}),
+      offer: formatOfferWithAvailability(offer),
     });
   } catch (error) {
     return handleControllerError(res, error, "Validate Offer Error");

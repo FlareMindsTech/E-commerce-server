@@ -1,6 +1,7 @@
 import Category from "../Models/Category.js";
 import Color from "../Models/Color.js";
 import Product from "../Models/Product.js";
+import TaxRule from "../Models/TaxRule.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
 import { recordInventoryTransaction } from "../Utils/reservationExpiry.js";
 import {
@@ -130,23 +131,78 @@ const prepareValidatedVariants = async (
   return { variants: normalized };
 };
 
-const formatProductForResponse = (product) => ({
-  ...product,
-  images: Array.isArray(product.images)
-    ? product.images.map((img) => (typeof img === "object" ? img.url : img))
-    : [],
-  variants: Array.isArray(product.variants)
-    ? product.variants.map((v) => ({
-        ...v,
-        colorName: v.colorName || (Array.isArray(v.color) ? v.color[0] : v.color) || "",
-      }))
-    : [],
-});
+const TAX_RULE_POPULATE_FIELDS = "_id name code hsnCode rate isActive effectiveFrom effectiveTo";
+
+const validateAndResolveProductTaxRule = async (rawTaxRuleId) => {
+  if (rawTaxRuleId === undefined) {
+    return { provided: false };
+  }
+  if (rawTaxRuleId === null || rawTaxRuleId === "") {
+    return { provided: true, taxRuleId: null };
+  }
+  const idStr = String(rawTaxRuleId).trim();
+  if (!isValidObjectId(idStr)) {
+    return { provided: true, status: 400, error: "Invalid taxRuleId" };
+  }
+  const rule = await TaxRule.findById(idStr).lean();
+  if (!rule) {
+    return { provided: true, status: 404, error: "Selected Tax Rule not found" };
+  }
+  if (rule.isActive !== true) {
+    return {
+      provided: true,
+      status: 400,
+      error: "Selected Tax Rule is inactive. Please select an active Tax Rule.",
+    };
+  }
+  return { provided: true, taxRuleId: rule._id, rule };
+};
+
+const formatProductForResponse = (product, { includeTaxRule = false } = {}) => {
+  const plain = typeof product?.toObject === "function" ? product.toObject() : { ...product };
+  const formatted = {
+    ...plain,
+    images: Array.isArray(plain.images)
+      ? plain.images.map((img) => (typeof img === "object" ? img.url : img))
+      : [],
+    variants: Array.isArray(plain.variants)
+      ? plain.variants.map((v) => ({
+          ...v,
+          colorName: v.colorName || (Array.isArray(v.color) ? v.color[0] : v.color) || "",
+        }))
+      : [],
+  };
+
+  if (includeTaxRule) {
+    const rawRule = plain.taxRuleId;
+    if (rawRule && typeof rawRule === "object" && rawRule._id) {
+      formatted.taxRuleId = String(rawRule._id);
+      formatted.taxRule = {
+        _id: rawRule._id,
+        name: rawRule.name,
+        code: rawRule.code,
+        hsnCode: rawRule.hsnCode || "",
+        rate: Number(rawRule.rate || 0),
+        isActive: Boolean(rawRule.isActive),
+        effectiveFrom: rawRule.effectiveFrom || null,
+        effectiveTo: rawRule.effectiveTo || null,
+      };
+    } else {
+      formatted.taxRuleId = rawRule ? String(rawRule) : null;
+      formatted.taxRule = null;
+    }
+  } else {
+    delete formatted.taxRuleId;
+    delete formatted.taxRule;
+  }
+
+  return formatted;
+};
 
 // Create Product
 export const createProduct = async (req, res) => {
   try {
-    let { category, name, description, status } = req.body || {};
+    let { category, name, description, status, taxRuleId } = req.body || {};
     let variants = parseVariantsInput(req.body?.variants);
 
     const cleanName = asNonEmptyString(name);
@@ -159,6 +215,13 @@ export const createProduct = async (req, res) => {
 
     const cat = await Category.findOne({ _id: category, isActive: { $ne: false } });
     if (!cat) return res.status(404).json({ success: false, message: "Category not found" });
+
+    const taxRuleValidation = await validateAndResolveProductTaxRule(taxRuleId);
+    if (taxRuleValidation.error) {
+      return res
+        .status(taxRuleValidation.status || 400)
+        .json({ success: false, message: taxRuleValidation.error });
+    }
 
     const existingProduct = await Product.findOne({ name: cleanName, isActive: { $ne: false } });
     if (existingProduct) {
@@ -180,6 +243,7 @@ export const createProduct = async (req, res) => {
 
     const product = await Product.create({
       category,
+      taxRuleId: taxRuleValidation.provided ? taxRuleValidation.taxRuleId : null,
       name: cleanName,
       description,
       status: resolvedStatus,
@@ -189,8 +253,13 @@ export const createProduct = async (req, res) => {
     });
 
     await product.populate("variants.mainColorId", COLOR_POPULATE_FIELDS);
+    await product.populate("taxRuleId", TAX_RULE_POPULATE_FIELDS);
 
-    res.status(201).json({ success: true, message: "Product created successfully", data: product });
+    res.status(201).json({
+      success: true,
+      message: "Product created successfully",
+      data: formatProductForResponse(product, { includeTaxRule: true }),
+    });
   } catch (error) {
     return handleControllerError(res, error, "Create Product Error");
   }
@@ -341,6 +410,7 @@ export const getAllProducts = async (req, res) => {
       Product.find(query)
         .populate("category", "name")
         .populate("variants.mainColorId", COLOR_POPULATE_FIELDS)
+        .populate("taxRuleId", TAX_RULE_POPULATE_FIELDS)
         .sort({ [safeSortBy]: sortOrder })
         .skip(skip)
         .limit(limit)
@@ -348,7 +418,9 @@ export const getAllProducts = async (req, res) => {
       Product.countDocuments(query),
     ]);
 
-    const formattedProducts = (products || []).map(formatProductForResponse);
+    const formattedProducts = (products || []).map((prod) =>
+      formatProductForResponse(prod, { includeTaxRule: isAdmin })
+    );
 
     const totalPages = Math.max(1, Math.ceil(total / limit));
 
@@ -379,6 +451,7 @@ export const getProductById = async (req, res) => {
     })
       .populate("category", "name")
       .populate("variants.mainColorId", COLOR_POPULATE_FIELDS)
+      .populate("taxRuleId", TAX_RULE_POPULATE_FIELDS)
       .lean();
     if (!product) return res.status(404).json({ success: false, message: "Product not found" });
 
@@ -390,7 +463,7 @@ export const getProductById = async (req, res) => {
 
     res.json({
       success: true,
-      data: formatProductForResponse(product),
+      data: formatProductForResponse(product, { includeTaxRule: isAdmin }),
     });
   } catch (error) {
     return handleControllerError(res, error, "Get Product Error");
@@ -450,11 +523,21 @@ export const updateProduct = async (req, res) => {
       return res.status(400).json({ message: "Invalid product ID" });
     }
 
-    const { category, name, description, status, removeImages } = req.body || {};
+    const { category, name, description, status, removeImages, taxRuleId } = req.body || {};
     const variants = parseVariantsInput(req.body?.variants);
 
     const product = await Product.findOne({ _id: req.params.id, isActive: { $ne: false } });
     if (!product) return res.status(404).json({ message: "Product not found" });
+
+    if (taxRuleId !== undefined) {
+      const taxRuleValidation = await validateAndResolveProductTaxRule(taxRuleId);
+      if (taxRuleValidation.error) {
+        return res
+          .status(taxRuleValidation.status || 400)
+          .json({ success: false, message: taxRuleValidation.error });
+      }
+      product.taxRuleId = taxRuleValidation.taxRuleId;
+    }
 
     if (category) {
       if (!isValidObjectId(String(category))) {
@@ -507,7 +590,12 @@ export const updateProduct = async (req, res) => {
 
     await product.save();
     await product.populate("variants.mainColorId", COLOR_POPULATE_FIELDS);
-    res.json({ success: true, message: "Product updated successfully", data: product });
+    await product.populate("taxRuleId", TAX_RULE_POPULATE_FIELDS);
+    res.json({
+      success: true,
+      message: "Product updated successfully",
+      data: formatProductForResponse(product, { includeTaxRule: true }),
+    });
   } catch (error) {
     return handleControllerError(res, error, "Update Product Error");
   }
