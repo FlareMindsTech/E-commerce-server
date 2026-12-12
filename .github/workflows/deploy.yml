@@ -43,7 +43,10 @@ jobs:
              git fetch origin main &&
              git reset --hard origin/main &&
              npm ci --omit=dev &&
-             pm2 restart ecommerce-server --update-env'
+             pm2 delete ecommerce-server 2>/dev/null || true &&
+             pkill -f "node /var/www/ecommerce-server/index.js" || true &&
+             set -a && . ./.env && set +a &&
+             setsid /usr/bin/node /var/www/ecommerce-server/index.js >> /var/www/ecommerce-server/ecommerce-server.log 2>&1 < /dev/null &'
 
       - name: Verify local port and HTTPS endpoint
         run: |
@@ -52,4 +55,12 @@ jobs:
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes \
             "${{ secrets.LIGHTSAIL_USER }}@${{ secrets.LIGHTSAIL_HOST }}" \
-            'pm2 pid ecommerce-server > /dev/null && sleep 5 && ss -tln | grep -q "7801" && CODE=$(curl -s -o /dev/null -w "%{http_code}" https://api.labelaadvi.com) && echo "HTTP status: $CODE" && test "$CODE" -lt 500'
+            'for i in $(seq 1 15); do
+               ss -tln | grep -q ":7801\b" && break
+               sleep 1
+             done
+             pgrep -f "node /var/www/ecommerce-server/index.js" > /dev/null &&
+             ss -tln | grep -q ":7801\b" &&
+             CODE=$(curl -s -o /dev/null -w "%{http_code}" https://api.labelaadvi.com) &&
+             echo "HTTP status: $CODE" &&
+             test "$CODE" -lt 500'
