@@ -2,7 +2,7 @@ import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import User from "../Models/User.js";
 import Order from "../Models/Order.js";
-import { sendEmail } from "../Utils/sendEmail.js";
+import { sendEmail, isEmailConfigured } from "../Utils/sendEmail.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
 import { logger } from "../Utils/logger.js";
 import {
@@ -123,14 +123,55 @@ export const loginUser = async (req, res) => {
   }
 };
 
+export const resolveFrontendResetBaseUrl = () => {
+  const candidates = [process.env.FRONTEND_URL, process.env.CLIENT_URL];
+  const isProd = process.env.NODE_ENV === "production";
+
+  for (const rawCandidate of candidates) {
+    if (typeof rawCandidate !== "string") continue;
+    const first = rawCandidate.split(",")[0].trim().replace(/\/+$/, "");
+    if (!first) continue;
+
+    try {
+      const parsed = new URL(first);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (isProd && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
+        continue;
+      }
+      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+};
+
 // ---------------- Forgot Password (Non-Enumerating) ----------------
 export const forgotPassword = async (req, res) => {
   try {
     const emailRaw = asNonEmptyString(req.body?.email);
-    if (!emailRaw || !/^\S+@\S+\.\S+$/.test(emailRaw)) {
+    if (!emailRaw || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(emailRaw)) {
       return res.status(400).json({ message: "Valid email is required" });
     }
     const email = emailRaw.toLowerCase();
+
+    const baseUrl = resolveFrontendResetBaseUrl();
+    if (!baseUrl) {
+      logger.error("Forgot password unavailable: missing or invalid FRONTEND_URL/CLIENT_URL");
+      return res.status(503).json({
+        success: false,
+        message: "Password reset service is temporarily unavailable. Please try again later.",
+      });
+    }
+
+    if (!isEmailConfigured()) {
+      logger.error("Forgot password unavailable: SMTP configuration is missing");
+      return res.status(503).json({
+        success: false,
+        message: "Password reset service is temporarily unavailable. Please try again later.",
+      });
+    }
+
     const genericMessage =
       "If an account exists for that email, a password reset link has been sent.";
 
@@ -139,20 +180,19 @@ export const forgotPassword = async (req, res) => {
       return res.status(200).json({ success: true, message: genericMessage });
     }
 
-    const resetToken = crypto.randomBytes(20).toString("hex");
+    const resetToken = crypto.randomBytes(32).toString("hex");
     user.resetPasswordToken = crypto.createHash("sha256").update(resetToken).digest("hex");
     user.resetPasswordExpire = Date.now() + 15 * 60 * 1000;
     await user.save();
 
-    const baseUrl = (process.env.CLIENT_URL || "").replace(/\/+$/, "");
     const resetUrl = `${baseUrl}/#/reset-password/${resetToken}`;
-    const message = `Click here to reset your password: ${resetUrl}`;
+    const message = `You requested a password reset. Click here to reset your password (valid for 15 minutes): ${resetUrl}`;
 
     const htmlMessage = `
       <h2>Password Reset Request</h2>
-      <p>You requested a password reset. Click the link below to reset:</p>
-      <a href="${resetUrl}" target="_blank">Reset Password</a>
-      <p>If you did not request this, please ignore this email.</p>
+      <p>You requested a password reset. Click the link below to reset your password:</p>
+      <p><a href="${resetUrl}" target="_blank" rel="noopener noreferrer">Reset Password</a></p>
+      <p>This link will expire in 15 minutes. If you did not request this, please ignore this email.</p>
     `;
 
     try {
@@ -162,9 +202,16 @@ export const forgotPassword = async (req, res) => {
         userId: String(user._id),
         error: emailErr?.message,
       });
+      user.resetPasswordToken = undefined;
+      user.resetPasswordExpire = undefined;
+      await user.save().catch(() => {});
+      return res.status(503).json({
+        success: false,
+        message: "Unable to send password reset email right now. Please try again later.",
+      });
     }
 
-    res.status(200).json({ success: true, message: genericMessage });
+    return res.status(200).json({ success: true, message: genericMessage });
   } catch (err) {
     return handleControllerError(res, err, "Forgot Password Error");
   }
@@ -174,7 +221,7 @@ export const forgotPassword = async (req, res) => {
 export const resetPassword = async (req, res) => {
   try {
     const rawToken = asNonEmptyString(req.params?.token);
-    if (!rawToken) {
+    if (!rawToken || !/^[a-f0-9]{32,128}$/i.test(rawToken)) {
       return res.status(400).json({ message: "Invalid or expired token" });
     }
 
@@ -187,6 +234,7 @@ export const resetPassword = async (req, res) => {
       resetPasswordToken,
       resetPasswordExpire: { $gt: Date.now() },
       isActive: { $ne: false },
+      status: { $ne: "Inactive" },
     }).select("+password");
 
     if (!user) {
@@ -196,6 +244,10 @@ export const resetPassword = async (req, res) => {
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     const confirmPassword =
       typeof req.body?.confirmPassword === "string" ? req.body.confirmPassword : "";
+
+    if (!password || !confirmPassword) {
+      return res.status(400).json({ message: "Password and confirm password are required" });
+    }
 
     if (password !== confirmPassword) {
       return res.status(400).json({ message: "Passwords do not match" });
@@ -221,7 +273,7 @@ export const resetPassword = async (req, res) => {
     user.resetPasswordExpire = undefined;
     await user.save();
 
-    res.json({ message: "Password reset successful" });
+    return res.json({ success: true, message: "Password reset successful" });
   } catch (err) {
     return handleControllerError(res, err, "Reset Password Error");
   }

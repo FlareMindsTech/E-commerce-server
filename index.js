@@ -31,6 +31,7 @@ import { ensureDefaultTaxRuleFromLegacySettings } from "./Utils/pricingConfig.js
 import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
 import { startReservationExpiryWorker } from "./Utils/reservationExpiry.js";
+import { verifyEmailTransporter } from "./Utils/sendEmail.js";
 import { ensureSeededColors } from "./Utils/seedColors.js";
 import {
   ensureMigratedCarousels,
@@ -55,8 +56,9 @@ app.use(requestLoggerMiddleware);
 // Strict origin allowlist CORS configuration
 const buildAllowedOrigins = () => {
   const configured = [
+    process.env.FRONTEND_URL,
     process.env.CLIENT_URL,
-    
+    process.env.ADMIN_URL,
     process.env.API_URL,
     process.env.BACKEND_URL,
     ...(process.env.ALLOWED_ORIGINS || "").split(","),
@@ -281,6 +283,7 @@ if (isMainModule && process.env.NODE_ENV !== "test") {
         logger.error("Failed to migrate legacy tax settings", { error: taxMigErr?.message });
       }
       startReservationExpiryWorker();
+      verifyEmailTransporter().catch(() => {});
     })
     .catch((err) => {
       logger.error("Could not connect to MongoDB", { error: err?.message });
