@@ -5,6 +5,7 @@ import Payment from "../Models/Payment.js";
 import Offer from "../Models/Offer.js";
 import CouponUsage from "../Models/CouponUsage.js";
 import InventoryTransaction from "../Models/InventoryTransaction.js";
+import { enqueueOrderInvoice } from "./invoiceQueue.js";
 import { logger } from "./logger.js";
 
 /**
@@ -93,14 +94,23 @@ export const restoreOrderItemsInventory = async (
     session = null,
     releaseCoupon = true,
     couponStatus = "released",
+    preloadedOrderItems = null,
   } = {}
 ) => {
   if (!order) return { restoredItems: 0, releasedCoupons: 0 };
 
   const itemIds = order.orderItems || [];
-  const orderItems = await OrderItem.find({ _id: { $in: itemIds } }).session(
-    session || null
-  );
+  let orderItems;
+  if (Array.isArray(preloadedOrderItems)) {
+    const idSet = new Set(itemIds.map((id) => String(id)));
+    orderItems = preloadedOrderItems.filter(
+      (it) => idSet.has(String(it._id)) || String(it.order || "") === String(order._id)
+    );
+  } else {
+    orderItems = await OrderItem.find({ _id: { $in: itemIds } }).session(
+      session || null
+    );
+  }
 
   let restoredItems = 0;
 
@@ -175,32 +185,44 @@ export const restoreOrderItemsInventory = async (
   return { restoredItems, releasedCoupons };
 };
 
-/**
- * Scan and atomically release expired unpaid order reservations.
- */
-export const releaseExpiredOrderReservations = async ({ limit = 50 } = {}) => {
-  const now = new Date();
-  const candidates = await Order.find({
-    status: { $in: ["pending_payment", "pending"] },
-    stockReserved: true,
-    reservationExpiresAt: { $lte: now },
-  })
-    .sort({ reservationExpiresAt: 1 })
-    .limit(limit);
+const consumeReservedCouponsForOrder = async (orderId, now = new Date()) => {
+  if (!orderId) return 0;
+  const reservedUsages = await CouponUsage.find({
+    orderId,
+    status: "reserved",
+  });
 
-  let expiredCount = 0;
-
-  for (const candidate of candidates) {
-    // Safety check: if a paid/authorized payment exists for this order, do not expire it
-    const paidPayment = await Payment.findOne({
-      order: candidate._id,
-      status: { $in: ["paid", "partially_refunded", "refunded"] },
-    });
-    if (paidPayment) {
-      continue;
+  let consumedCount = 0;
+  for (const usage of reservedUsages) {
+    const updatedUsage = await CouponUsage.findOneAndUpdate(
+      { _id: usage._id, status: "reserved" },
+      { $set: { status: "consumed", usedAt: now } },
+      { new: true }
+    );
+    if (updatedUsage && usage.couponId) {
+      const decremented = await Offer.findOneAndUpdate(
+        { _id: usage.couponId, reserved_count: { $gt: 0 } },
+        { $inc: { used_count: 1, reserved_count: -1 } }
+      );
+      if (!decremented) {
+        await Offer.findByIdAndUpdate(usage.couponId, { $inc: { used_count: 1 } });
+      }
+      consumedCount += 1;
     }
+  }
+  return consumedCount;
+};
 
-    const claimed = await Order.findOneAndUpdate(
+const reconcileOrderWithPaidPayment = async (
+  candidate,
+  paidPayment,
+  now,
+  preloadedOrderItems
+) => {
+  const paymentStatus = String(paidPayment.status || "").toLowerCase();
+
+  if (paymentStatus === "refunded") {
+    const claimedRefunded = await Order.findOneAndUpdate(
       {
         _id: candidate._id,
         status: { $in: ["pending_payment", "pending"] },
@@ -208,16 +230,20 @@ export const releaseExpiredOrderReservations = async ({ limit = 50 } = {}) => {
       },
       {
         $set: {
-          status: "expired",
+          status: "refunded",
           stockReserved: false,
           stockReleasedAt: now,
-          cancelReason: "Payment reservation expired",
+          reservationExpiresAt: null,
+          refundedAmount: Number(
+            paidPayment.refundedAmount ?? candidate.total_amount ?? 0
+          ),
+          "statusDates.refunded": now,
         },
         $push: {
           statusHistory: {
-            status: "expired",
+            status: "refunded",
             shipmentStatus: candidate.shipmentStatus || "pending",
-            note: "Order reservation expired; stock and coupons released",
+            note: "Reconciled refunded payment during reservation expiry check",
             timestamp: now,
           },
         },
@@ -225,32 +251,196 @@ export const releaseExpiredOrderReservations = async ({ limit = 50 } = {}) => {
       { new: true }
     );
 
-    if (!claimed) continue;
-
-    await restoreOrderItemsInventory(claimed, {
-      type: "ORDER_RELEASED",
-      reason: "Order reservation expired",
-      couponStatus: "expired",
-    });
-
-    expiredCount += 1;
+    if (claimedRefunded) {
+      await restoreOrderItemsInventory(claimedRefunded, {
+        type: "ORDER_RELEASED",
+        reason: "Reconciled refunded payment",
+        couponStatus: "released",
+        preloadedOrderItems,
+      });
+      return "reconciled_refunded";
+    }
+    return "skipped";
   }
 
-  if (expiredCount > 0) {
-    logger.info("Released expired order reservations", { expiredCount });
+  const targetStatus =
+    paymentStatus === "partially_refunded" ? "partially_refunded" : "confirmed";
+  const updateSet = {
+    status: targetStatus,
+    paidAt: candidate.paidAt || paidPayment.capturedAt || now,
+    reservationExpiresAt: null,
+    [`statusDates.${targetStatus}`]: now,
+  };
+  if (paymentStatus === "partially_refunded") {
+    updateSet.refundedAmount = Number(paidPayment.refundedAmount || 0);
   }
 
-  return { expiredCount };
+  const reconciled = await Order.findOneAndUpdate(
+    {
+      _id: candidate._id,
+      status: { $in: ["pending_payment", "pending"] },
+    },
+    {
+      $set: updateSet,
+      $push: {
+        statusHistory: {
+          status: targetStatus,
+          shipmentStatus: candidate.shipmentStatus || "pending",
+          note: "Payment reconciled from existing payment record",
+          timestamp: now,
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!reconciled) {
+    return "skipped";
+  }
+
+  await consumeReservedCouponsForOrder(reconciled._id, now);
+  if (targetStatus === "confirmed") {
+    enqueueOrderInvoice(reconciled._id);
+  }
+  return "reconciled_paid";
+};
+
+let activeExpiryPromise = null;
+
+/**
+ * Scan and atomically release expired unpaid order reservations.
+ */
+export const releaseExpiredOrderReservations = async ({ limit = 50 } = {}) => {
+  if (activeExpiryPromise) {
+    return activeExpiryPromise;
+  }
+
+  activeExpiryPromise = (async () => {
+    const now = new Date();
+    const candidates = await Order.find({
+      status: { $in: ["pending_payment", "pending"] },
+      stockReserved: true,
+      reservationExpiresAt: { $lte: now },
+    })
+      .sort({ reservationExpiresAt: 1 })
+      .limit(limit);
+
+    if (!candidates || candidates.length === 0) {
+      return { expiredCount: 0, reconciledCount: 0 };
+    }
+
+    const candidateIds = candidates.map((c) => c._id);
+    const allItemIds = candidates.flatMap((c) => c.orderItems || []);
+
+    const [paidPayments, preloadedOrderItems] = await Promise.all([
+      Payment.find({
+        order: { $in: candidateIds },
+        status: { $in: ["paid", "partially_refunded", "refunded"] },
+      }),
+      allItemIds.length > 0
+        ? OrderItem.find({ _id: { $in: allItemIds } })
+        : Promise.resolve([]),
+    ]);
+
+    const paymentPriority = { paid: 3, partially_refunded: 2, refunded: 1 };
+    const paidPaymentByOrderId = new Map();
+    for (const p of paidPayments || []) {
+      const key = String(p.order);
+      const prev = paidPaymentByOrderId.get(key);
+      if (
+        !prev ||
+        (paymentPriority[p.status] || 0) > (paymentPriority[prev.status] || 0)
+      ) {
+        paidPaymentByOrderId.set(key, p);
+      }
+    }
+
+    let expiredCount = 0;
+    let reconciledCount = 0;
+
+    for (const candidate of candidates) {
+      // Reconcile if a paid/refunded payment already exists so this order is not re-scanned on every tick
+      const paidPayment = paidPaymentByOrderId.get(String(candidate._id));
+      if (paidPayment) {
+        const outcome = await reconcileOrderWithPaidPayment(
+          candidate,
+          paidPayment,
+          now,
+          preloadedOrderItems
+        );
+        if (outcome !== "skipped") {
+          reconciledCount += 1;
+        }
+        continue;
+      }
+
+      const claimed = await Order.findOneAndUpdate(
+        {
+          _id: candidate._id,
+          status: { $in: ["pending_payment", "pending"] },
+          stockReserved: true,
+        },
+        {
+          $set: {
+            status: "expired",
+            stockReserved: false,
+            stockReleasedAt: now,
+            reservationExpiresAt: null,
+            cancelReason: "Payment reservation expired",
+          },
+          $push: {
+            statusHistory: {
+              status: "expired",
+              shipmentStatus: candidate.shipmentStatus || "pending",
+              note: "Order reservation expired; stock and coupons released",
+              timestamp: now,
+            },
+          },
+        },
+        { new: true }
+      );
+
+      if (!claimed) continue;
+
+      await restoreOrderItemsInventory(claimed, {
+        type: "ORDER_RELEASED",
+        reason: "Order reservation expired",
+        couponStatus: "expired",
+        preloadedOrderItems,
+      });
+
+      expiredCount += 1;
+    }
+
+    if (expiredCount > 0 || reconciledCount > 0) {
+      logger.info("Processed expired order reservations", {
+        expiredCount,
+        reconciledCount,
+      });
+    }
+
+    return { expiredCount, reconciledCount };
+  })().finally(() => {
+    activeExpiryPromise = null;
+  });
+
+  return activeExpiryPromise;
 };
 
 let expiryTimer = null;
 
+export const isReservationExpiryRunning = () => Boolean(activeExpiryPromise);
+
 export const startReservationExpiryWorker = ({
   intervalMs = Number(process.env.ORDER_EXPIRY_CHECK_MS || 60 * 1000),
+  allowInTest = false,
 } = {}) => {
-  if (expiryTimer || process.env.NODE_ENV === "test") return expiryTimer;
+  if (expiryTimer || (process.env.NODE_ENV === "test" && !allowInTest)) return expiryTimer;
 
   expiryTimer = setInterval(() => {
+    if (activeExpiryPromise) {
+      return;
+    }
     releaseExpiredOrderReservations().catch((err) => {
       logger.error("Reservation expiry worker error", { error: err?.message });
     });

@@ -1,7 +1,7 @@
 import Report from "../Models/Report.js";
 import User from "../Models/User.js";
 import Admin from "../Models/Admin.js";
-import { sendEmail } from "../Utils/sendEmail.js";
+import { enqueueEmail } from "../Utils/sendEmail.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -67,13 +67,14 @@ export const createReport = async (req, res) => {
         <p>${escapeHtml(message)}</p>
       `;
 
-      try {
-        await Promise.all(
-          adminEmails.map((adminEmail) => sendEmail(adminEmail, subject, message, html))
-        );
-      } catch (emailErr) {
-        console.error("Error sending emails to admins:", emailErr.message);
-      }
+      enqueueEmail({
+        to: adminEmails,
+        subject,
+        text: message,
+        html,
+        context: "Report admin alert email",
+        meta: { reportId: String(report._id) },
+      });
     }
 
     res.status(201).json({

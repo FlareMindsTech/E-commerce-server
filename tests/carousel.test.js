@@ -409,9 +409,11 @@ test("1 & 4. Admin creates homepage carousel with multiple images and retrieves 
   const homeBody = homeRes.json;
   assert.equal(homeBody.data.title, "Festive Collection");
   assert.equal(homeBody.data.categoryId, null);
-  assert.equal(homeBody.data.images.length, 3);
+  assert.equal(homeBody.data.images.length, 5);
   // Alt fallback uses carousel title instead of meaningless names, and publicId is not exposed publicly
   assert.equal(homeBody.data.images[2].alt, "Festive Collection");
+  assert.equal(homeBody.data.images[3].alt, "Secondary Slide 1");
+  assert.equal(homeBody.data.images[4].alt, "New Arrivals");
   assert.equal(homeBody.data.images[0].publicId, undefined);
 });
 

@@ -3,6 +3,8 @@ import { logger } from "./logger.js";
 
 let pooledTransporter = null;
 let overrideTransporterForTests = null;
+let activePooledSends = 0;
+let pendingPoolReset = false;
 
 export const getEmailConfig = () => {
   const user = String(process.env.SMTP_USER || process.env.EMAIL_USER || "").trim();
@@ -81,9 +83,13 @@ function createTransporterForConfig(cfg, overrides = {}) {
   });
 }
 
-function getTransporter() {
+function acquireTransporter() {
   if (overrideTransporterForTests) {
-    return overrideTransporterForTests;
+    return {
+      transporter: overrideTransporterForTests,
+      isPooled: false,
+      shouldClose: false,
+    };
   }
   const cfg = getEmailConfig();
   if (cfg.port === 25) {
@@ -92,10 +98,19 @@ function getTransporter() {
   if (process.env.SMTP_POOL === "true") {
     if (!pooledTransporter) {
       pooledTransporter = createTransporterForConfig(cfg);
+      pendingPoolReset = false;
     }
-    return pooledTransporter;
+    return {
+      transporter: pooledTransporter,
+      isPooled: true,
+      shouldClose: false,
+    };
   }
-  return createTransporterForConfig(cfg);
+  return {
+    transporter: createTransporterForConfig(cfg),
+    isPooled: false,
+    shouldClose: true,
+  };
 }
 
 const TRANSIENT_SMTP_NET_CODES = new Set([
@@ -110,10 +125,15 @@ const TRANSIENT_SMTP_NET_CODES = new Set([
 ]);
 
 export const resetEmailTransporter = () => {
+  if (activePooledSends > 0) {
+    pendingPoolReset = true;
+    return;
+  }
   if (pooledTransporter && typeof pooledTransporter.close === "function") {
     pooledTransporter.close();
   }
   pooledTransporter = null;
+  pendingPoolReset = false;
 };
 
 export const setEmailTransporterForTests = (customTransporter) => {
@@ -129,9 +149,10 @@ export const verifyEmailTransporter = async () => {
   }
 
   const cfg = getEmailConfig();
+  let acquired = null;
   try {
-    const transporter = getTransporter();
-    await transporter.verify();
+    acquired = acquireTransporter();
+    await acquired.transporter.verify();
     logger.info("SMTP connection successful", {
       host: cfg.host,
       port: cfg.port,
@@ -148,10 +169,17 @@ export const verifyEmailTransporter = async () => {
       error: error?.message,
     });
     return { ok: false, reason: "verify_failed" };
+  } finally {
+    if (acquired?.shouldClose && typeof acquired.transporter?.close === "function") {
+      acquired.transporter.close();
+    }
   }
 };
 
 export const sendEmail = async (to, subject, text, html = null, attachmentPath = null) => {
+  let acquired = null;
+  let countedAsPooled = false;
+
   try {
     if (!overrideTransporterForTests && !isEmailConfigured()) {
       throw new Error("SMTP configuration is missing");
@@ -162,7 +190,11 @@ export const sendEmail = async (to, subject, text, html = null, attachmentPath =
       throw new Error("Recipient email is missing");
     }
 
-    const transporter = getTransporter();
+    acquired = acquireTransporter();
+    if (acquired.isPooled) {
+      activePooledSends += 1;
+      countedAsPooled = true;
+    }
 
     const mailOptions = {
       from: cfg.fromAddress || `"LabelAadvi" <${cfg.user || "noreply@labelaadvi.com"}>`,
@@ -182,7 +214,7 @@ export const sendEmail = async (to, subject, text, html = null, attachmentPath =
       ];
     }
 
-    await transporter.sendMail(mailOptions);
+    await acquired.transporter.sendMail(mailOptions);
   } catch (error) {
     const cfg = getEmailConfig();
     const isTransientPort587Failure =
@@ -191,7 +223,9 @@ export const sendEmail = async (to, subject, text, html = null, attachmentPath =
       TRANSIENT_SMTP_NET_CODES.has(String(error?.code || "").toUpperCase());
 
     if (isTransientPort587Failure) {
-      resetEmailTransporter();
+      if (acquired?.isPooled) {
+        pendingPoolReset = true;
+      }
       let fallbackTransporter = null;
       try {
         logger.warn("Primary SMTP port 587 connection failed; retrying once on port 465 SSL", {
@@ -237,7 +271,10 @@ export const sendEmail = async (to, subject, text, html = null, attachmentPath =
       }
     }
 
-    resetEmailTransporter();
+    if (acquired?.isPooled) {
+      pendingPoolReset = true;
+    }
+
     logger.error("Error sending email", {
       host: cfg.host,
       port: cfg.port,
@@ -247,6 +284,66 @@ export const sendEmail = async (to, subject, text, html = null, attachmentPath =
       command: error?.command,
       error: error?.message,
     });
-    throw new Error("Email could not be sent");
+
+    const outErr = new Error(
+      error?.code
+        ? `Email could not be sent (${error.code}${error.responseCode ? ` ${error.responseCode}` : ""})`
+        : "Email could not be sent"
+    );
+    if (error?.code) outErr.code = error.code;
+    if (error?.responseCode) outErr.responseCode = error.responseCode;
+    if (error?.command) outErr.command = error.command;
+    outErr.cause = error;
+    throw outErr;
+  } finally {
+    if (acquired?.shouldClose && typeof acquired.transporter?.close === "function") {
+      acquired.transporter.close();
+    }
+    if (countedAsPooled) {
+      activePooledSends = Math.max(0, activePooledSends - 1);
+      if (pendingPoolReset && activePooledSends === 0) {
+        resetEmailTransporter();
+      }
+    }
   }
+};
+
+export const enqueueEmail = ({
+  to,
+  subject,
+  text,
+  html = null,
+  attachmentPath = null,
+  context = "Background email",
+  meta = {},
+}) => {
+  const recipients = (Array.isArray(to) ? to : [to])
+    .map((addr) => String(addr || "").trim())
+    .filter(Boolean);
+
+  if (recipients.length === 0) return;
+
+  setImmediate(() => {
+    (async () => {
+      for (const recipient of recipients) {
+        try {
+          await sendEmail(recipient, subject, text, html, attachmentPath);
+        } catch (emailErr) {
+          logger.warn(`${context} failed`, {
+            ...meta,
+            recipient,
+            code: emailErr?.code,
+            responseCode: emailErr?.responseCode,
+            error: emailErr?.message,
+          });
+        }
+      }
+    })().catch((err) => {
+      logger.error("Unhandled background email error", {
+        context,
+        ...meta,
+        error: err?.message,
+      });
+    });
+  });
 };

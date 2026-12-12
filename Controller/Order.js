@@ -8,7 +8,7 @@ import TaxRule from "../Models/TaxRule.js";
 import User from "../Models/User.js";
 import CouponUsage from "../Models/CouponUsage.js";
 import razorpayInstance, { isRazorpayConfigured } from "../Utils/razorpay.js";
-import { sendEmail } from "../Utils/sendEmail.js";
+import { enqueueEmail } from "../Utils/sendEmail.js";
 import { enqueueOrderInvoice } from "../Utils/invoiceQueue.js";
 import { withTransaction } from "../Utils/withTransaction.js";
 import {
@@ -1511,25 +1511,28 @@ export const updateShipment = async (req, res) => {
 
     const userName = getDisplayName(order.user);
     if (order.user?.email && status) {
-      try {
-        const subject = `Shipment Update — Order #${order._id}`;
-        const text = `Dear ${userName}, your shipment status has been updated to ${status}.`;
-        const html = `
-          <div style="font-family: Arial, Helvetica, sans-serif; padding: 20px; color: #333;">
-            <h2 style="color:#0D6EFD; margin-bottom: 10px;">Shipment Update</h2>
-            <p style="font-size: 15px;">Hello <b>${userName}</b>,<br>Your shipment status has been updated.</p>
-            <div style="background: #F4F6FA; padding: 12px 15px; border-radius: 6px; margin-top: 10px; font-size: 14px;">
-              <p style="margin:5px 0;"><strong>Order ID:</strong> ${order._id}</p>
-              <p style="margin:5px 0;"><strong>Current Status:</strong> ${status}</p>
-              ${order.courierName ? `<p style="margin:5px 0;"><strong>Courier:</strong> ${order.courierName}</p>` : ""}
-              ${order.expectedDelivery ? `<p style="margin:5px 0;"><strong>Expected Delivery:</strong> ${new Date(order.expectedDelivery).toLocaleDateString()}</p>` : ""}
-            </div>
+      const subject = `Shipment Update — Order #${order._id}`;
+      const text = `Dear ${userName}, your shipment status has been updated to ${status}.`;
+      const html = `
+        <div style="font-family: Arial, Helvetica, sans-serif; padding: 20px; color: #333;">
+          <h2 style="color:#0D6EFD; margin-bottom: 10px;">Shipment Update</h2>
+          <p style="font-size: 15px;">Hello <b>${userName}</b>,<br>Your shipment status has been updated.</p>
+          <div style="background: #F4F6FA; padding: 12px 15px; border-radius: 6px; margin-top: 10px; font-size: 14px;">
+            <p style="margin:5px 0;"><strong>Order ID:</strong> ${order._id}</p>
+            <p style="margin:5px 0;"><strong>Current Status:</strong> ${status}</p>
+            ${order.courierName ? `<p style="margin:5px 0;"><strong>Courier:</strong> ${order.courierName}</p>` : ""}
+            ${order.expectedDelivery ? `<p style="margin:5px 0;"><strong>Expected Delivery:</strong> ${new Date(order.expectedDelivery).toLocaleDateString()}</p>` : ""}
           </div>
-        `;
-        await sendEmail(order.user.email, subject, text, html);
-      } catch (emailErr) {
-        logger.warn("Shipment email failed", { orderId: String(order._id), error: emailErr?.message });
-      }
+        </div>
+      `;
+      enqueueEmail({
+        to: order.user.email,
+        subject,
+        text,
+        html,
+        context: "Shipment update email",
+        meta: { orderId: String(order._id) },
+      });
     }
 
     res.json({
@@ -1762,16 +1765,14 @@ export const refundOrderPayment = async (
     await order.save();
 
     if (order.user?.email) {
-      try {
-        const userName = getDisplayName(order.user);
-        await sendEmail(
-          order.user.email,
-          `Order #${order._id} ${isFullRefund ? "Refunded" : "Partially Refunded"}`,
-          `Hi ${userName}, a refund of ₹${boundedRefundAmount} for Order ID ${order._id} has been processed.`
-        );
-      } catch (emailErr) {
-        logger.warn("Refund email failed", { orderId: String(order._id), error: emailErr?.message });
-      }
+      const userName = getDisplayName(order.user);
+      enqueueEmail({
+        to: order.user.email,
+        subject: `Order #${order._id} ${isFullRefund ? "Refunded" : "Partially Refunded"}`,
+        text: `Hi ${userName}, a refund of ₹${boundedRefundAmount} for Order ID ${order._id} has been processed.`,
+        context: "Refund email",
+        meta: { orderId: String(order._id) },
+      });
     }
 
     return {

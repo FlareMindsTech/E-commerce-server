@@ -5,7 +5,7 @@ import razorpayInstance from "../Utils/razorpay.js";
 import crypto from "crypto";
 import { confirmOrderPayment, refundOrderPayment } from "./Order.js";
 import { restoreOrderItemsInventory, releaseReservedCouponsForOrder } from "../Utils/reservationExpiry.js";
-import { sendEmail } from "../Utils/sendEmail.js";
+import { enqueueEmail } from "../Utils/sendEmail.js";
 import { logger } from "../Utils/logger.js";
 import {
   isValidObjectId,
@@ -396,28 +396,46 @@ export const razorpayWebhook = async (req, res) => {
       asNonEmptyString(req.headers["x-razorpay-event-id"]) ||
       `${event}:${refundEntity?.id || entity.id}`;
 
-    // Idempotent event registration via WebhookEvent unique index
-    const existingEvent = await WebhookEvent.findOne({ eventId: eventKey });
-    if (existingEvent && ["processed", "ignored"].includes(existingEvent.status)) {
-      return res.json({ received: true, duplicate: true });
-    }
-
-    if (!existingEvent) {
-      try {
-        webhookRecord = await WebhookEvent.create({
-          eventId: eventKey,
-          eventType: event,
-          paymentId: entity.id || null,
-          status: "processing",
-        });
-      } catch (createErr) {
-        if (createErr?.code === 11000) {
-          return res.json({ received: true, duplicate: true });
-        }
+    // Atomic idempotent event claiming via WebhookEvent unique index:
+    // prevents duplicate concurrent execution when an event is already "processing", "processed", or "ignored".
+    const staleProcessingBefore = new Date(
+      Date.now() - Number(process.env.WEBHOOK_PROCESSING_STALE_MS || 5 * 60 * 1000)
+    );
+    try {
+      webhookRecord = await WebhookEvent.create({
+        eventId: eventKey,
+        eventType: event,
+        paymentId: entity.id || null,
+        status: "processing",
+      });
+    } catch (createErr) {
+      if (createErr?.code !== 11000) {
         throw createErr;
       }
-    } else {
-      webhookRecord = existingEvent;
+
+      const reclaimed = await WebhookEvent.findOneAndUpdate(
+        {
+          eventId: eventKey,
+          $or: [
+            { status: "failed" },
+            { status: "processing", updatedAt: { $lte: staleProcessingBefore } },
+          ],
+        },
+        {
+          $set: {
+            status: "processing",
+            eventType: event,
+            paymentId: entity.id || null,
+            error: null,
+          },
+        },
+        { new: true }
+      );
+
+      if (!reclaimed) {
+        return res.json({ received: true, duplicate: true });
+      }
+      webhookRecord = reclaimed;
     }
 
     const lookupOr = [];
@@ -552,18 +570,16 @@ export const razorpayWebhook = async (req, res) => {
       }
 
       if (payment.order?.user?.email) {
-        try {
-          const userName =
-            `${payment.order.user.firstName || ""} ${payment.order.user.lastName || ""}`.trim() ||
-            "Customer";
-          await sendEmail(
-            payment.order.user.email,
-            `Payment Failed for Order #${payment.order._id}`,
-            `Hi ${userName}, your payment of ₹${payment.amount} failed. Please try again.`
-          );
-        } catch (emailErr) {
-          logger.warn("Failed payment email error", { error: emailErr?.message });
-        }
+        const userName =
+          `${payment.order.user.firstName || ""} ${payment.order.user.lastName || ""}`.trim() ||
+          "Customer";
+        enqueueEmail({
+          to: payment.order.user.email,
+          subject: `Payment Failed for Order #${payment.order._id}`,
+          text: `Hi ${userName}, your payment of ₹${payment.amount} failed. Please try again.`,
+          context: "Failed payment email",
+          meta: { orderId: String(payment.order._id) },
+        });
       }
     } else if (event === "payment.refunded" || event === "refund.processed") {
       // Determine delta refund amount cleanly (supports partial & full refunds)

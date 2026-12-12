@@ -96,23 +96,65 @@ export const dispatchOrderInvoice = async (orderId, { requestId = null } = {}) =
     }).catch(() => {});
     return { status: "failed", error: err?.message };
   } finally {
-    if (invoicePath && fs.existsSync(invoicePath)) {
-      fs.unlink(invoicePath, () => {});
+    if (invoicePath) {
+      await fs.promises.unlink(invoicePath).catch((err) => {
+        if (err?.code !== "ENOENT") {
+          logger.warn("Failed to remove temporary invoice PDF", {
+            invoicePath,
+            error: err?.message,
+          });
+        }
+      });
     }
   }
 };
 
+const MAX_CONCURRENT_INVOICES = Math.max(
+  1,
+  Number(process.env.INVOICE_QUEUE_CONCURRENCY || 2)
+);
+const pendingInvoiceJobs = [];
+const queuedOrderIds = new Set();
+let activeInvoiceJobs = 0;
+
+export const getInvoiceQueueStats = () => ({
+  active: activeInvoiceJobs,
+  pending: pendingInvoiceJobs.length,
+  concurrency: MAX_CONCURRENT_INVOICES,
+});
+
+const drainInvoiceQueue = () => {
+  while (activeInvoiceJobs < MAX_CONCURRENT_INVOICES && pendingInvoiceJobs.length > 0) {
+    const job = pendingInvoiceJobs.shift();
+    activeInvoiceJobs += 1;
+
+    setImmediate(() => {
+      dispatchOrderInvoice(job.orderId, { requestId: job.requestId })
+        .catch((err) => {
+          logger.error("Unhandled invoice queue error", {
+            orderId: job.key,
+            requestId: job.requestId,
+            error: err?.message,
+          });
+        })
+        .finally(() => {
+          queuedOrderIds.delete(job.key);
+          activeInvoiceJobs -= 1;
+          drainInvoiceQueue();
+        });
+    });
+  }
+};
+
 export const enqueueOrderInvoice = (orderId, { requestId = null } = {}) => {
-  if (mongoose.connection.readyState !== 1) {
+  if (!orderId || mongoose.connection.readyState !== 1) {
     return;
   }
-  setImmediate(() => {
-    dispatchOrderInvoice(orderId, { requestId }).catch((err) => {
-      logger.error("Unhandled invoice queue error", {
-        orderId: String(orderId),
-        requestId,
-        error: err?.message,
-      });
-    });
-  });
+  const key = String(orderId);
+  if (queuedOrderIds.has(key)) {
+    return;
+  }
+  queuedOrderIds.add(key);
+  pendingInvoiceJobs.push({ key, orderId, requestId });
+  drainInvoiceQueue();
 };

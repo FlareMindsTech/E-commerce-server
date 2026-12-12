@@ -2,21 +2,74 @@ import PDFDocument from "pdfkit";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { logger } from "./logger.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // --- Serverless-safe directory (/tmp) ---
 const invoiceDir = "/tmp/invoices";
-if (!fs.existsSync(invoiceDir)) {
-  fs.mkdirSync(invoiceDir, { recursive: true });
-}
+const logoPath = path.join(__dirname, "assets", "images", "LABEL AADVI-10.png");
+
+let dirReadyPromise = null;
+const ensureInvoiceDir = () => {
+  if (!dirReadyPromise) {
+    dirReadyPromise = fs.promises.mkdir(invoiceDir, { recursive: true }).catch((err) => {
+      dirReadyPromise = null;
+      throw err;
+    });
+  }
+  return dirReadyPromise;
+};
+
+let cachedLogoPromise = null;
+export const preloadInvoiceLogo = () => {
+  if (!cachedLogoPromise) {
+    cachedLogoPromise = fs.promises.readFile(logoPath).catch((err) => {
+      if (err?.code !== "ENOENT") {
+        logger.warn("Failed to read invoice logo", { logoPath, error: err?.message });
+      } else {
+        logger.warn("Invoice logo not found", { logoPath });
+      }
+      return null;
+    });
+  }
+  return cachedLogoPromise;
+};
 
 export const generateInvoicePDF = async (order) => {
+  await ensureInvoiceDir();
+  const logoBuffer = await preloadInvoiceLogo();
+
+  const pdfPath = path.join(invoiceDir, `invoice_${order._id}.pdf`);
+  const doc = new PDFDocument({ size: "A4", margin: 45 });
+  const stream = fs.createWriteStream(pdfPath);
+
+  const streamCompletion = new Promise((resolve, reject) => {
+    const cleanup = () => {
+      stream.off("finish", onFinish);
+      stream.off("error", onError);
+      doc.off("error", onError);
+    };
+    const onFinish = () => {
+      cleanup();
+      resolve(pdfPath);
+    };
+    const onError = (err) => {
+      cleanup();
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+      reject(err);
+    };
+    stream.once("finish", onFinish);
+    stream.once("error", onError);
+    doc.once("error", onError);
+  });
+  // Prevent unhandled rejection if drawing throws synchronously before awaiting streamCompletion
+  streamCompletion.catch(() => {});
+
   try {
-    const pdfPath = path.join(invoiceDir, `invoice_${order._id}.pdf`);
-    const doc = new PDFDocument({ size: "A4", margin: 45 });
-    const stream = fs.createWriteStream(pdfPath);
     doc.pipe(stream);
 
     // ---------------- COLORS ----------------
@@ -26,16 +79,13 @@ export const generateInvoicePDF = async (order) => {
     const text = "#111111";
 
     // ---------------- LOGO (TOP CENTER) ----------------
-    const logoPath = path.join(__dirname, "assets", "images", "LABEL AADVI-10.png");
-    if (fs.existsSync(logoPath)) {
+    if (logoBuffer) {
       const logoWidth = 100;
       const pageWidth = doc.page.width;
       const x = (pageWidth - logoWidth) / 2;
 
-      doc.image(logoPath, x, 20, { width: logoWidth });
+      doc.image(logoBuffer, x, 20, { width: logoWidth });
       doc.moveDown(4); // spacing after logo
-    } else {
-      console.log("Logo not found at:", logoPath);
     }
 
 
@@ -128,7 +178,8 @@ export const generateInvoicePDF = async (order) => {
 
     doc.font("Helvetica").fillColor("#111");
 
-    order.orderItems.forEach((item, index) => {
+    const items = Array.isArray(order.orderItems) ? order.orderItems : [];
+    items.forEach((item, index) => {
       const productName = item.productName || item.product?.name || "Unknown Product";
       const price = item.price || 0;
       const qty = item.quantity || 1;
@@ -184,12 +235,16 @@ export const generateInvoicePDF = async (order) => {
 
     doc.end();
 
-    return new Promise((resolve, reject) => {
-      stream.on("finish", () => resolve(pdfPath));
-      stream.on("error", reject);
-    });
+    return await streamCompletion;
   } catch (err) {
-    console.error("PDF Error:", err);
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+    await fs.promises.unlink(pdfPath).catch(() => {});
+    logger.error("PDF generation failed", {
+      orderId: String(order?._id || ""),
+      error: err?.message,
+    });
     throw err;
   }
 };
