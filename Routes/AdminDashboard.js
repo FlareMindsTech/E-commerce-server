@@ -6,11 +6,11 @@ import {
   getDashboardProducts,
   getDashboardCategories,
 } from "../Controller/AdminDashboard.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 
 const router = express.Router();
 
-router.use(Auth, authorizeRoles("admin", "super admin"));
+router.use(Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("dashboard"));
 
 router.get("/summary", getDashboardSummary);
 router.get("/revenue", getDashboardRevenue);

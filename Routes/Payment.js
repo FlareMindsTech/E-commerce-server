@@ -7,7 +7,7 @@ import {
   getPaymentById,
   getAllPayments,
 } from "../Controller/Payment.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 import { paymentLimiter } from "../Middleware/rateLimiter.js";
 
 const router = express.Router();
@@ -23,6 +23,7 @@ router.post(
   "/refund",
   Auth,
   authorizeRoles("super admin", "admin"),
+  requireAdminPermission("billing"),
   paymentLimiter,
   refundPayment
 );
@@ -31,9 +32,9 @@ router.post(
 router.post("/webhook", razorpayWebhook);
 
 // Get all payments (admin & super admin only) <-- MUST come before /:id
-router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllPayments);
+router.get("/all", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("billing"), getAllPayments);
 
 // Get payment by ID (owner or admin)
-router.get("/:id", Auth, getPaymentById);
+router.get("/:id", Auth, requireAdminPermission("billing"), getPaymentById);
 
 export default router;

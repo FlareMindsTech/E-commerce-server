@@ -6,7 +6,7 @@ import {
   updateAddress,
   deleteAddress,
 } from "../Controller/Address.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 
 const router = express.Router();
 
@@ -14,7 +14,7 @@ const router = express.Router();
 router.post("/create", Auth, authorizeRoles("user", "admin", "super admin"), createAddress);
 
 // Get all addresses (admin only)
-router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllAddresses);
+router.get("/all", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("users", "billing"), getAllAddresses);
 
 // Get addresses by user
 router.get("/user/:userId", Auth, authorizeRoles("user", "admin", "super admin"), getUserAddresses);

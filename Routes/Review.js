@@ -5,7 +5,7 @@ import {
   getReviewsByVariant,
   deleteReview,
 } from "../Controller/Review.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 
 const router = express.Router();
 
@@ -13,7 +13,7 @@ const router = express.Router();
 router.post("/create", Auth, createReview);
 
 // GET -> Admin paginated review list
-router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllReviews);
+router.get("/all", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("products", "billing"), getAllReviews);
 
 // GET -> Get reviews for a product
 router.get("/product/:id", getReviewsByVariant);

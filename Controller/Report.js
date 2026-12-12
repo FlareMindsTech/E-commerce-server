@@ -5,6 +5,7 @@ import { sendEmail } from "../Utils/sendEmail.js";
 import {
   isValidObjectId,
   asNonEmptyString,
+  escapeRegex,
   parsePagination,
   handleControllerError,
 } from "../Utils/validation.js";
@@ -84,7 +85,7 @@ export const createReport = async (req, res) => {
   }
 };
 
-// Get all Reports (Admin only, paginated)
+// Get all Reports (Admin only, paginated + optional search)
 export const getReports = async (req, res) => {
   try {
     const { page, limit, skip } = parsePagination(req.query, {
@@ -92,13 +93,25 @@ export const getReports = async (req, res) => {
       maxLimit: 200,
     });
 
+    const query = {};
+    const search = asNonEmptyString(req.query?.search);
+    if (search) {
+      const rx = { $regex: escapeRegex(search), $options: "i" };
+      query.$or = [
+        { name: rx },
+        { email: rx },
+        { phone: rx },
+        { message: rx },
+      ];
+    }
+
     const [reports, total] = await Promise.all([
-      Report.find()
+      Report.find(query)
         .populate("user", "firstName lastName email")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit),
-      Report.countDocuments(),
+      Report.countDocuments(query),
     ]);
 
     res.status(200).json({

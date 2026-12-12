@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { ADMIN_PERMISSION_KEYS } from "../Utils/adminPermissions.js";
 
 const adminSchema = new mongoose.Schema(
   {
@@ -23,6 +24,15 @@ const adminSchema = new mongoose.Schema(
         type: String, 
         enum: ["super admin", "admin"], 
         default: "admin" },
+    hasCustomPermissions: {
+      type: Boolean,
+      default: false,
+    },
+    permissions: {
+      type: [String],
+      enum: ADMIN_PERMISSION_KEYS,
+      default: () => [...ADMIN_PERMISSION_KEYS],
+    },
 
     status:{
     type: String,

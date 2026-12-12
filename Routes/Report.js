@@ -5,7 +5,7 @@ import {
   getReportById,
   deleteReport,
 } from "../Controller/Report.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 
 const router = express.Router();
 
@@ -13,12 +13,12 @@ const router = express.Router();
 router.post("/create", Auth, createReport);
 
 // GET → Get all reports (Admin only)
-router.get("/all", Auth, authorizeRoles("super admin", "admin"), getReports);
+router.get("/all", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("inquiries"), getReports);
 
 // GET → Get single report by ID (Admin only)
-router.get("/byId/:id", Auth, authorizeRoles("super admin", "admin"), getReportById);
+router.get("/byId/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("inquiries"), getReportById);
 
 // DELETE → Delete a report by ID (Admin only)
-router.delete("/delete/:id", Auth, authorizeRoles("super admin", "admin"), deleteReport);
+router.delete("/delete/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("inquiries"), deleteReport);
 
 export default router;

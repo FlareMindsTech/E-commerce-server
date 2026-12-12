@@ -6,7 +6,7 @@ import {
   updateCategory,
   deleteCategory,
 } from "../Controller/Category.js";
-import { Auth, authorizeRoles, optionalAuth } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, optionalAuth, requireAdminPermission } from "../Middleware/Auth.js";
 import { upload } from "../Utils/cloud.js";
 
 const router = express.Router();
@@ -17,7 +17,7 @@ const categoryUploadFields = upload.fields([
 ]);
 
 // Create category (Admin & Super Admin)
-router.post("/create", Auth, authorizeRoles("admin", "super admin"), categoryUploadFields, createCategory);
+router.post("/create", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("products"), categoryUploadFields, createCategory);
 
 // Get all categories (Public / Optional Auth)
 router.get("/all", optionalAuth, getAllCategories);
@@ -26,7 +26,7 @@ router.get("/all", optionalAuth, getAllCategories);
 router.get("/byId/:id", optionalAuth, getCategoryById);
 
 // Update category (Admin & Super Admin)
-router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), categoryUploadFields, updateCategory);
+router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("products"), categoryUploadFields, updateCategory);
 
 // Delete category (Super Admin only)
 router.delete("/delete/:id", Auth, authorizeRoles("super admin"), deleteCategory);

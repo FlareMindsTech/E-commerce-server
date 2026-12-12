@@ -1,6 +1,6 @@
 import express from "express";
 import { upload } from "../Utils/cloud.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 import {
   getHomeCarousel,
   getCategoryCarousel,
@@ -30,15 +30,16 @@ router.get("/category/:categoryId", getCategoryCarousel);
 router.get("/all", getCarouselImages);
 
 // Admin carousel management endpoints
-router.get("/admin/all", Auth, authorizeRoles("super admin", "admin"), getAdminCarousels);
-router.get("/admin/:id", Auth, authorizeRoles("super admin", "admin"), getAdminCarouselById);
-router.post("/", Auth, authorizeRoles("super admin", "admin"), carouselUploadFields, createCarousel);
-router.put("/reorder", Auth, authorizeRoles("super admin", "admin"), reorderCarousels);
-router.put("/:id", Auth, authorizeRoles("super admin", "admin"), updateCarousel);
+router.get("/admin/all", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("carousel"), getAdminCarousels);
+router.get("/admin/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("carousel"), getAdminCarouselById);
+router.post("/", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("carousel"), carouselUploadFields, createCarousel);
+router.put("/reorder", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("carousel"), reorderCarousels);
+router.put("/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("carousel"), updateCarousel);
 router.post(
   "/:id/images",
   Auth,
   authorizeRoles("super admin", "admin"),
+  requireAdminPermission("carousel"),
   carouselUploadFields,
   uploadCarouselImages
 );
@@ -46,14 +47,16 @@ router.put(
   "/:id/images/reorder",
   Auth,
   authorizeRoles("super admin", "admin"),
+  requireAdminPermission("carousel"),
   reorderCarouselImages
 );
 router.delete(
   "/:id/images/:imageId",
   Auth,
   authorizeRoles("super admin", "admin"),
+  requireAdminPermission("carousel"),
   deleteCarouselImage
 );
-router.delete("/:id", Auth, authorizeRoles("super admin", "admin"), deleteCarousel);
+router.delete("/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("carousel"), deleteCarousel);
 
 export default router;

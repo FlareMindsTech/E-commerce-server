@@ -6,12 +6,12 @@ import {
   deleteNotification,
   getAllNotifications,
 } from "../Controller/Notification.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 
 const router = express.Router();
 
 // Create notification (Admin only)
-router.post("/create", Auth, authorizeRoles("admin", "super admin"), createNotification);
+router.post("/create", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("billing", "dashboard"), createNotification);
 
 // Get notifications for a specific user (Owner or Admin)
 router.get("/Id/:userId", Auth, getUserNotifications);
@@ -23,6 +23,6 @@ router.put("/update/:id/read", Auth, markAsRead);
 router.delete("/delete/:id", Auth, deleteNotification);
 
 // Get all notifications (Admin only)
-router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllNotifications);
+router.get("/all", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("billing", "dashboard"), getAllNotifications);
 
 export default router;

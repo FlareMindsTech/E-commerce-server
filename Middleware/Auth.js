@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import UserSchema from "../Models/User.js";
 import adminSchema from "../Models/Admin.js";
+import { hasAdminPermission } from "../Utils/adminPermissions.js";
 
 const extractToken = (req) => {
   const headerToken = req.headers.token;
@@ -98,6 +99,32 @@ export const authorizeRoles = (...allowedRoles) => {
       next();
     } catch (error) {
       return res.status(500).json({ message: "Authorization error" });
+    }
+  };
+};
+
+// ✅ Granular Admin Module Permission middleware (passes super admins & non-admin user routes)
+export const requireAdminPermission = (...requiredPermissions) => {
+  return (req, res, next) => {
+    try {
+      if (!req.user || !req.user.id) {
+        return res.status(401).json({ message: "Authorization token required" });
+      }
+      const role = typeof req.user.role === "string" ? req.user.role.toLowerCase() : "";
+      if (role === "super admin" || (role !== "admin" && role !== "super admin")) {
+        return next();
+      }
+      if (!hasAdminPermission(req.user, ...requiredPermissions)) {
+        return res.status(403).json({
+          success: false,
+          code: "ADMIN_PERMISSION_DENIED",
+          message: `Access denied: missing permission for [${requiredPermissions.join(", ")}]`,
+          requiredPermissions,
+        });
+      }
+      return next();
+    } catch {
+      return res.status(500).json({ message: "Permission check error" });
     }
   };
 };

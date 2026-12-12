@@ -1,5 +1,5 @@
 import express from "express";
-import { Auth, authorizeRoles, optionalAuth } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, optionalAuth, requireAdminPermission } from "../Middleware/Auth.js";
 import { getPricingSettings, updatePricingSettings } from "../Controller/Settings.js";
 
 const router = express.Router();
@@ -8,6 +8,6 @@ const router = express.Router();
 router.get("/pricing", optionalAuth, getPricingSettings);
 
 // Admin-only settings update
-router.put("/pricing", Auth, authorizeRoles("admin", "super admin"), updatePricingSettings);
+router.put("/pricing", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("pricing"), updatePricingSettings);
 
 export default router;

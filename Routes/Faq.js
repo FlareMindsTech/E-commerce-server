@@ -1,5 +1,5 @@
 import express from "express";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 import {
   getPublicFaqs,
   getAdminFaqs,
@@ -15,10 +15,10 @@ const router = express.Router();
 router.get("/", getPublicFaqs);
 
 // Admin FAQ management endpoints
-router.get("/admin", Auth, authorizeRoles("super admin", "admin"), getAdminFaqs);
-router.post("/", Auth, authorizeRoles("super admin", "admin"), createFaq);
-router.put("/:id", Auth, authorizeRoles("super admin", "admin"), updateFaq);
-router.patch("/:id/status", Auth, authorizeRoles("super admin", "admin"), toggleFaqStatus);
-router.delete("/:id", Auth, authorizeRoles("super admin", "admin"), deleteFaq);
+router.get("/admin", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("faqs"), getAdminFaqs);
+router.post("/", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("faqs"), createFaq);
+router.put("/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("faqs"), updateFaq);
+router.patch("/:id/status", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("faqs"), toggleFaqStatus);
+router.delete("/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("faqs"), deleteFaq);
 
 export default router;

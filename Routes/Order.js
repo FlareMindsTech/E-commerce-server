@@ -13,7 +13,7 @@ import {
   updateReturnStatus,
   triggerReleaseExpiredReservations,
 } from "../Controller/Order.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 import { paymentLimiter } from "../Middleware/rateLimiter.js";
 import { isValidObjectId } from "../Utils/validation.js";
 
@@ -26,25 +26,26 @@ router.post("/checkout", Auth, paymentLimiter, checkoutOrder);
 router.post("/create", Auth, paymentLimiter, createOrder);
 
 // Get all (Admin sees all, User sees only their own)
-router.get("/all", Auth, getAllOrders);
+router.get("/all", Auth, requireAdminPermission("billing", "dashboard"), getAllOrders);
 
 // Get by ID (Owner or Admin)
-router.get("/byId/:id", Auth, getOrderById);
+router.get("/byId/:id", Auth, requireAdminPermission("billing", "dashboard"), getOrderById);
 
 // Update Order by ID (Admin Only)
-router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), updateOrder);
+router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("billing"), updateOrder);
 
 // Cancel Order safely (Owner for unpaid / pre-shipment, Admin with automatic refund for paid orders)
-router.post("/cancel/:id", Auth, paymentLimiter, cancelOrder);
+router.post("/cancel/:id", Auth, paymentLimiter, requireAdminPermission("billing"), cancelOrder);
 
 // Delete/Cancel Order by ID (Owner for unpaid pending orders, or Admin)
-router.delete("/delete/:id", Auth, deleteOrder);
+router.delete("/delete/:id", Auth, requireAdminPermission("billing"), deleteOrder);
 
 // Physical return & QC lifecycle (Admin Only)
 router.put(
   "/return-status/:id",
   Auth,
   authorizeRoles("admin", "super admin"),
+  requireAdminPermission("billing"),
   updateReturnStatus
 );
 
@@ -53,6 +54,7 @@ router.post(
   "/release-expired",
   Auth,
   authorizeRoles("admin", "super admin"),
+  requireAdminPermission("billing"),
   triggerReleaseExpiredReservations
 );
 
@@ -61,6 +63,7 @@ router.post(
   "/confirm/:id",
   Auth,
   authorizeRoles("admin", "super admin"),
+  requireAdminPermission("billing"),
   async (req, res) => {
     if (!isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, message: "Invalid order ID" });
@@ -78,6 +81,7 @@ router.post(
   "/refund/:id",
   Auth,
   authorizeRoles("admin", "super admin"),
+  requireAdminPermission("billing"),
   paymentLimiter,
   async (req, res) => {
     if (!isValidObjectId(req.params.id)) {
@@ -98,6 +102,7 @@ router.put(
   "/shipment/:id",
   Auth,
   authorizeRoles("admin", "super admin"),
+  requireAdminPermission("billing"),
   updateShipment
 );
 

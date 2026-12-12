@@ -9,6 +9,11 @@ import {
   parsePagination,
   handleControllerError,
 } from "../Utils/validation.js";
+import {
+  ADMIN_PERMISSION_KEYS,
+  resolveEffectivePermissions,
+  validateAndNormalizePermissions,
+} from "../Utils/adminPermissions.js";
 
 const passwordRegex = /^(?=.*[A-Z])(?=.*[a-z])(?=.*\d).{8,}$/;
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -61,6 +66,7 @@ export const loginAdmin = async (req, res) => {
 
     const token = generateToken(admin._id, admin.role);
 
+    const effectivePermissions = resolveEffectivePermissions(admin);
     res.json({
       token,
       id: admin._id,
@@ -68,6 +74,8 @@ export const loginAdmin = async (req, res) => {
       name: admin.name,
       email: admin.email,
       status: admin.status,
+      hasCustomPermissions: Boolean(admin.hasCustomPermissions),
+      permissions: effectivePermissions,
     });
   } catch (err) {
     return handleControllerError(res, err, "Admin Login Error");
@@ -95,6 +103,8 @@ export const getAdminMe = async (req, res) => {
         email: admin.email,
         role: admin.role,
         status: admin.status,
+        hasCustomPermissions: Boolean(admin.hasCustomPermissions),
+        permissions: resolveEffectivePermissions(admin),
         createdAt: admin.createdAt,
       },
     });
@@ -225,11 +235,29 @@ export const createAdmin = async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
+    let hasCustomPermissions = false;
+    let permissions = [...ADMIN_PERMISSION_KEYS];
+    if (roleRaw === "admin" && req.body?.permissions !== undefined) {
+      const check = validateAndNormalizePermissions(req.body.permissions);
+      if (!check.valid) {
+        return res.status(400).json({ message: check.error });
+      }
+      if (check.permissions.length === 0) {
+        return res.status(400).json({
+          message: "Select at least one dashboard module permission for this admin",
+        });
+      }
+      hasCustomPermissions = true;
+      permissions = check.permissions;
+    }
+
     const newAdmin = await Admin.create({
       name,
       email,
       password: hashedPassword,
       role: roleRaw,
+      hasCustomPermissions,
+      permissions,
       isActive: true,
     });
 
@@ -240,6 +268,8 @@ export const createAdmin = async (req, res) => {
         name: newAdmin.name,
         email: newAdmin.email,
         role: newAdmin.role,
+        hasCustomPermissions: Boolean(newAdmin.hasCustomPermissions),
+        permissions: resolveEffectivePermissions(newAdmin),
       },
     });
   } catch (error) {
@@ -271,6 +301,15 @@ export const getAdmins = async (req, res) => {
       Admin.countDocuments(query),
     ]);
 
+    const normalizedAdmins = admins.map((doc) => {
+      const plain = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
+      return {
+        ...plain,
+        hasCustomPermissions: Boolean(plain.hasCustomPermissions),
+        permissions: resolveEffectivePermissions(plain),
+      };
+    });
+
     const totalPages = Math.max(1, Math.ceil(total / limit));
 
     res.status(200).json({
@@ -279,7 +318,7 @@ export const getAdmins = async (req, res) => {
       total,
       totalPages,
       pagination: { page, limit, total, totalPages },
-      admins,
+      admins: normalizedAdmins,
     });
   } catch (error) {
     return handleControllerError(res, error, "Get Admins Error");
@@ -294,13 +333,19 @@ export const getAdminById = async (req, res) => {
     }
 
     const callerRole = (req.user.role || "").toLowerCase();
-    if (callerRole !== "super admin" && req.user.id !== req.params.id) {
+    const callerId = String(req.user._id || req.user.id || "");
+    if (callerRole !== "super admin" && callerId !== String(req.params.id)) {
       return res.status(403).json({ message: "Access denied" });
     }
 
     const admin = await Admin.findOne({ _id: req.params.id, isActive: { $ne: false } }).select("-password");
     if (!admin) return res.status(404).json({ message: "Admin not found" });
-    res.status(200).json(admin);
+    const plain = typeof admin.toObject === "function" ? admin.toObject() : { ...admin };
+    res.status(200).json({
+      ...plain,
+      hasCustomPermissions: Boolean(plain.hasCustomPermissions),
+      permissions: resolveEffectivePermissions(plain),
+    });
   } catch (error) {
     return handleControllerError(res, error, "Get Admin Error");
   }
@@ -378,6 +423,25 @@ export const updateAdmin = async (req, res) => {
       admin.status = status;
     }
 
+    if (admin.role === "super admin") {
+      admin.hasCustomPermissions = false;
+      admin.permissions = [...ADMIN_PERMISSION_KEYS];
+      if (typeof admin.markModified === "function") admin.markModified("permissions");
+    } else if (req.body?.permissions !== undefined) {
+      const check = validateAndNormalizePermissions(req.body.permissions);
+      if (!check.valid) {
+        return res.status(400).json({ message: check.error });
+      }
+      if (check.permissions.length === 0) {
+        return res.status(400).json({
+          message: "Select at least one dashboard module permission for this admin",
+        });
+      }
+      admin.hasCustomPermissions = true;
+      admin.permissions = check.permissions;
+      if (typeof admin.markModified === "function") admin.markModified("permissions");
+    }
+
     await admin.save();
     res.status(200).json({
       message: "Admin updated successfully",
@@ -387,6 +451,8 @@ export const updateAdmin = async (req, res) => {
         email: admin.email,
         role: admin.role,
         status: admin.status,
+        hasCustomPermissions: Boolean(admin.hasCustomPermissions),
+        permissions: resolveEffectivePermissions(admin),
       },
     });
   } catch (error) {
@@ -401,7 +467,7 @@ export const deleteAdmin = async (req, res) => {
       return res.status(400).json({ message: "Invalid admin ID" });
     }
 
-    if (req.user.id === req.params.id) {
+    if (String(req.user._id || req.user.id || "") === String(req.params.id)) {
       return res.status(400).json({ message: "You cannot delete yourself" });
     }
 

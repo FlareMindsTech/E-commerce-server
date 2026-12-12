@@ -14,7 +14,7 @@ import {
   deleteProfileImage,
 } from "../Controller/User.js";
 
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 import { authLimiter } from "../Middleware/rateLimiter.js";
 import { upload } from "../Utils/cloud.js";
 
@@ -27,8 +27,8 @@ router.post("/forgot-password", authLimiter, forgotPassword);
 router.post("/reset-password/:token", authLimiter, resetPassword);
 
 // ---------- Admin Routes ----------
-router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllUsers);
-router.get("/byId/:id", Auth, authorizeRoles("admin", "super admin"), getUserById);
+router.get("/all", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("users"), getAllUsers);
+router.get("/byId/:id", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("users"), getUserById);
 
 router.get("/me", Auth, getUserProfile);
 router.put("/update/:id", Auth, updateUserProfile);

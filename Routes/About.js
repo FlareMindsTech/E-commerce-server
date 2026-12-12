@@ -1,6 +1,6 @@
 import express from "express";
 import { upload } from "../Utils/cloud.js";
-import { Auth, authorizeRoles } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
 import {
   getPublicAboutCards,
   getAdminAboutCards,
@@ -23,14 +23,14 @@ const aboutUploadFields = upload.fields([
 router.get("/", getPublicAboutCards);
 
 // Admin About management endpoints (must register static segments before :id)
-router.get("/admin", Auth, authorizeRoles("super admin", "admin"), getAdminAboutCards);
-router.get("/admin/:id", Auth, authorizeRoles("super admin", "admin"), getAdminAboutCardById);
-router.post("/", Auth, authorizeRoles("super admin", "admin"), aboutUploadFields, createAboutCard);
-router.patch("/reorder", Auth, authorizeRoles("super admin", "admin"), reorderAboutCards);
-router.put("/reorder", Auth, authorizeRoles("super admin", "admin"), reorderAboutCards);
-router.put("/:id", Auth, authorizeRoles("super admin", "admin"), aboutUploadFields, updateAboutCard);
-router.patch("/:id", Auth, authorizeRoles("super admin", "admin"), aboutUploadFields, updateAboutCard);
-router.patch("/:id/status", Auth, authorizeRoles("super admin", "admin"), toggleAboutCardStatus);
-router.delete("/:id", Auth, authorizeRoles("super admin", "admin"), deleteAboutCard);
+router.get("/admin", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), getAdminAboutCards);
+router.get("/admin/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), getAdminAboutCardById);
+router.post("/", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), aboutUploadFields, createAboutCard);
+router.patch("/reorder", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), reorderAboutCards);
+router.put("/reorder", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), reorderAboutCards);
+router.put("/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), aboutUploadFields, updateAboutCard);
+router.patch("/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), aboutUploadFields, updateAboutCard);
+router.patch("/:id/status", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), toggleAboutCardStatus);
+router.delete("/:id", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("about"), deleteAboutCard);
 
 export default router;
