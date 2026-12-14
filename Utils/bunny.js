@@ -1,9 +1,6 @@
 import multer from "multer";
 import path from "path";
 import crypto from "crypto";
-import dotenv from "dotenv";
-
-dotenv.config();
 
 const storageEndpoint = (process.env.BUNNY_STORAGE_ENDPOINT || "").replace(/\/+$/, "");
 const storageAccessKey = process.env.BUNNY_STORAGE_ACCESS_KEY;

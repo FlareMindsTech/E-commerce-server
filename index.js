@@ -1,6 +1,7 @@
+import "dotenv/config";
+import fs from "fs";
 import express from "express";
 import mongoose from "mongoose";
-import dotenv from "dotenv";
 import cors from "cors";
 import helmet from "helmet";
 import { fileURLToPath } from "url";
@@ -31,15 +32,19 @@ import shippingRoutes from "./Routes/Shipping.js";
 import { ensureDefaultTaxRuleFromLegacySettings } from "./Utils/pricingConfig.js";
 import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
-import { startReservationExpiryWorker } from "./Utils/reservationExpiry.js";
-import { verifyEmailTransporter } from "./Utils/sendEmail.js";
+import {
+  startReservationExpiryWorker,
+  stopReservationExpiryWorker,
+} from "./Utils/reservationExpiry.js";
+import {
+  verifyEmailTransporter,
+  resetEmailTransporter,
+} from "./Utils/sendEmail.js";
 import { ensureSeededColors } from "./Utils/seedColors.js";
 import {
   ensureMigratedCarousels,
   ensureUniqueSortOrderPerCategory,
 } from "./Utils/migrateCarousel.js";
-
-dotenv.config();
 
 const app = express();
 app.set("trust proxy", 1);
@@ -244,15 +249,35 @@ app.use((err, req, res, _next) => {
   });
 });
 
-const isMainModule = (() => {
+const resolveComparablePath = (target) => {
+  if (!target) return "";
+  const resolved = path.resolve(target);
   try {
-    const currentFile = path.resolve(fileURLToPath(import.meta.url));
-    const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : "";
-    return currentFile === entryFile;
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+};
+
+export const isEntryPoint = ({
+  metaUrl = import.meta.url,
+  argv1 = process.argv[1],
+  pmExecPath = process.env.pm_exec_path,
+} = {}) => {
+  try {
+    const currentFile = resolveComparablePath(fileURLToPath(metaUrl));
+    const entryFile = resolveComparablePath(argv1);
+    const pm2File = resolveComparablePath(pmExecPath);
+    return (
+      currentFile === entryFile ||
+      (Boolean(pm2File) && currentFile === pm2File)
+    );
   } catch {
     return false;
   }
-})();
+};
+
+const isMainModule = isEntryPoint();
 
 if (isMainModule && process.env.NODE_ENV !== "test") {
   mongoose.set("strictQuery", false);
@@ -295,7 +320,51 @@ if (isMainModule && process.env.NODE_ENV !== "test") {
     });
 
   const PORT = process.env.PORT || 7000;
-  app.listen(PORT, () => logger.info(`Server running on port ${PORT}`));
+  const server = app.listen(PORT, () => logger.info(`Server running on port ${PORT}`));
+
+  mongoose.connection.on("error", (err) => {
+    logger.error("MongoDB connection error", { error: err?.message });
+  });
+  mongoose.connection.on("disconnected", () => {
+    logger.warn("MongoDB disconnected");
+  });
+
+  let isShuttingDown = false;
+  const shutdown = async (signal, exitCode = 0) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    logger.info("Graceful shutdown initiated", { signal, exitCode });
+
+    const forceTimer = setTimeout(() => {
+      logger.error("Forced shutdown after timeout", { signal });
+      process.exit(exitCode || 1);
+    }, 10_000);
+    if (typeof forceTimer.unref === "function") forceTimer.unref();
+
+    stopReservationExpiryWorker();
+    resetEmailTransporter();
+
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+    });
+    await mongoose.connection.close().catch(() => {});
+    process.exit(exitCode);
+  };
+
+  process.on("SIGINT", () => shutdown("SIGINT", 0));
+  process.on("SIGTERM", () => shutdown("SIGTERM", 0));
+  process.on("unhandledRejection", (reason) => {
+    logger.error("Unhandled Promise Rejection", {
+      error: reason instanceof Error ? reason.message : String(reason),
+    });
+  });
+  process.on("uncaughtException", (err) => {
+    logger.error("Uncaught Exception", {
+      error: err?.message || String(err),
+      stack: err?.stack,
+    });
+    shutdown("uncaughtException", 1);
+  });
 }
 
 export default app;

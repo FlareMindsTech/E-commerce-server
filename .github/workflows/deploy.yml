@@ -43,10 +43,13 @@ jobs:
              git fetch origin main &&
              git reset --hard origin/main &&
              npm ci --omit=dev &&
-             pm2 delete ecommerce-server 2>/dev/null || true &&
              pkill -f "node /var/www/ecommerce-server/index.js" || true &&
              set -a && . ./.env && set +a &&
-             setsid /usr/bin/node /var/www/ecommerce-server/index.js >> /var/www/ecommerce-server/ecommerce-server.log 2>&1 < /dev/null &'
+             if pm2 describe ecommerce-server >/dev/null 2>&1; then
+               pm2 restart ecommerce-server --update-env
+             else
+               pm2 start /var/www/ecommerce-server/index.js --name ecommerce-server
+             fi'
 
       - name: Verify local port and HTTPS endpoint
         run: |
@@ -59,7 +62,8 @@ jobs:
                ss -tln | grep -q ":7801\b" && break
                sleep 1
              done
-             pgrep -f "node /var/www/ecommerce-server/index.js" > /dev/null &&
+             PID=$(pm2 pid ecommerce-server | head -n 1) &&
+             test -n "$PID" && test "$PID" -gt 0 && kill -0 "$PID" &&
              ss -tln | grep -q ":7801\b" &&
              CODE=$(curl -s -o /dev/null -w "%{http_code}" https://api.labelaadvi.com) &&
              echo "HTTP status: $CODE" &&
