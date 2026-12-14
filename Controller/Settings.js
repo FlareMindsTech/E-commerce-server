@@ -47,6 +47,10 @@ export const getPricingSettings = async (req, res) => {
       taxEnabled: Boolean(settings.taxEnabled),
       shippingFee: Number(settings.shippingFee || 0),
       freeShippingThreshold: Number(settings.freeShippingThreshold || 0),
+      shippingProvider: settings.shippingProvider || "shiprocket",
+      shippingEnabled: Boolean(settings.shippingEnabled),
+      freeShippingEnabled: Boolean(settings.freeShippingEnabled),
+      fallbackShippingEnabled: Boolean(settings.fallbackShippingEnabled),
       taxMode: "per_product",
     };
 
@@ -58,6 +62,16 @@ export const getPricingSettings = async (req, res) => {
           defaultTaxRuleId: settings.defaultTaxRuleId || null,
           defaultTaxRule: formatRuleSummary(settings.defaultTaxRule),
           legacyTaxRate: Number(settings.legacyTaxRate || 0),
+          pickupPincode: settings.pickupPincode || "641664",
+          pickupLocation: settings.pickupLocation || "Palladam",
+          shippingQuoteTtlSeconds: Number(settings.shippingQuoteTtlSeconds || 300),
+          shippingMarkupType: settings.shippingMarkupType || "flat",
+          shippingMarkupValue: Number(settings.shippingMarkupValue || 0),
+          fallbackShippingFee: Number(settings.fallbackShippingFee || 0),
+          defaultPackageWeightKg: Number(settings.defaultPackageWeightKg || 0.5),
+          defaultPackageLengthCm: Number(settings.defaultPackageLengthCm || 30),
+          defaultPackageBreadthCm: Number(settings.defaultPackageBreadthCm || 25),
+          defaultPackageHeightCm: Number(settings.defaultPackageHeightCm || 5),
         },
       });
     }
@@ -156,6 +170,145 @@ export const updatePricingSettings = async (req, res) => {
       });
     }
 
+    const existingSettings = await getActivePricingSettings();
+
+    const shippingProvider =
+      body.shippingProvider !== undefined
+        ? String(body.shippingProvider || "").trim().toLowerCase()
+        : existingSettings.shippingProvider;
+    if (!["shiprocket", "fixed"].includes(shippingProvider)) {
+      return res.status(400).json({
+        success: false,
+        message: "shippingProvider must be either shiprocket or fixed",
+      });
+    }
+
+    let shippingEnabled = existingSettings.shippingEnabled;
+    if (body.shippingEnabled !== undefined) {
+      const parsedSE = parseStrictBoolean(body.shippingEnabled);
+      if (!parsedSE.valid) {
+        return res.status(400).json({ success: false, message: "shippingEnabled must be a boolean" });
+      }
+      shippingEnabled = parsedSE.value;
+    }
+
+    const pickupPincode =
+      body.pickupPincode !== undefined
+        ? String(body.pickupPincode || "").trim()
+        : existingSettings.pickupPincode || "641664";
+    if (!/^[1-9][0-9]{5}$/.test(pickupPincode)) {
+      return res.status(400).json({
+        success: false,
+        message: "pickupPincode must be a valid 6-digit Indian pincode",
+      });
+    }
+
+    const pickupLocation =
+      body.pickupLocation !== undefined
+        ? String(body.pickupLocation || "").trim() || "Palladam"
+        : existingSettings.pickupLocation || "Palladam";
+
+    const shippingMarkupType =
+      body.shippingMarkupType !== undefined
+        ? String(body.shippingMarkupType || "").trim().toLowerCase()
+        : existingSettings.shippingMarkupType || "flat";
+    if (!["flat", "percent"].includes(shippingMarkupType)) {
+      return res.status(400).json({
+        success: false,
+        message: "shippingMarkupType must be flat or percent",
+      });
+    }
+
+    const shippingMarkupValue =
+      body.shippingMarkupValue !== undefined
+        ? parseBoundedNumber(body.shippingMarkupValue, {
+            min: 0,
+            max: shippingMarkupType === "percent" ? 500 : 100000,
+          })
+        : { valid: true, value: Number(existingSettings.shippingMarkupValue || 0) };
+    if (!shippingMarkupValue.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "shippingMarkupValue must be a non-negative number",
+      });
+    }
+
+    let freeShippingEnabled = existingSettings.freeShippingEnabled;
+    if (body.freeShippingEnabled !== undefined) {
+      const parsedFSE = parseStrictBoolean(body.freeShippingEnabled);
+      if (!parsedFSE.valid) {
+        return res.status(400).json({ success: false, message: "freeShippingEnabled must be a boolean" });
+      }
+      freeShippingEnabled = parsedFSE.value;
+    } else if (body.freeShippingThreshold !== undefined && parsedFreeThreshold.value > 0) {
+      freeShippingEnabled = true;
+    }
+
+    let fallbackShippingEnabled = existingSettings.fallbackShippingEnabled;
+    if (body.fallbackShippingEnabled !== undefined) {
+      const parsedFallback = parseStrictBoolean(body.fallbackShippingEnabled);
+      if (!parsedFallback.valid) {
+        return res.status(400).json({ success: false, message: "fallbackShippingEnabled must be a boolean" });
+      }
+      fallbackShippingEnabled = parsedFallback.value;
+    }
+
+    const fallbackShippingFee =
+      body.fallbackShippingFee !== undefined
+        ? parseBoundedNumber(body.fallbackShippingFee, { min: 0 })
+        : { valid: true, value: Number(existingSettings.fallbackShippingFee || 0) };
+    if (!fallbackShippingFee.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "fallbackShippingFee must be a non-negative number",
+      });
+    }
+
+    const shippingQuoteTtlSeconds =
+      body.shippingQuoteTtlSeconds !== undefined
+        ? parseBoundedNumber(body.shippingQuoteTtlSeconds, { min: 30, max: 3600 })
+        : { valid: true, value: Number(existingSettings.shippingQuoteTtlSeconds || 300) };
+    if (!shippingQuoteTtlSeconds.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "shippingQuoteTtlSeconds must be between 30 and 3600 seconds",
+      });
+    }
+
+    const defaultPackageWeightKg =
+      body.defaultPackageWeightKg !== undefined
+        ? parseBoundedNumber(body.defaultPackageWeightKg, { min: 0.01, max: 1000 })
+        : { valid: true, value: Number(existingSettings.defaultPackageWeightKg || 0.5) };
+    if (!defaultPackageWeightKg.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "defaultPackageWeightKg must be greater than 0",
+      });
+    }
+
+    const defaultPackageLengthCm =
+      body.defaultPackageLengthCm !== undefined
+        ? parseBoundedNumber(body.defaultPackageLengthCm, { min: 0.5, max: 500 })
+        : { valid: true, value: Number(existingSettings.defaultPackageLengthCm || 30) };
+    const defaultPackageBreadthCm =
+      body.defaultPackageBreadthCm !== undefined
+        ? parseBoundedNumber(body.defaultPackageBreadthCm, { min: 0.5, max: 500 })
+        : { valid: true, value: Number(existingSettings.defaultPackageBreadthCm || 25) };
+    const defaultPackageHeightCm =
+      body.defaultPackageHeightCm !== undefined
+        ? parseBoundedNumber(body.defaultPackageHeightCm, { min: 0.5, max: 500 })
+        : { valid: true, value: Number(existingSettings.defaultPackageHeightCm || 5) };
+    if (
+      !defaultPackageLengthCm.valid ||
+      !defaultPackageBreadthCm.valid ||
+      !defaultPackageHeightCm.valid
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Default package dimensions (length, breadth, height) must be greater than 0",
+      });
+    }
+
     const updated = await StoreSettings.findOneAndUpdate(
       { key: "pricing" },
       {
@@ -166,6 +319,20 @@ export const updatePricingSettings = async (req, res) => {
           taxRate: legacyTaxRateToSave,
           shippingFee: parsedShippingFee.value,
           freeShippingThreshold: parsedFreeThreshold.value,
+          shippingProvider,
+          shippingEnabled,
+          pickupPincode,
+          pickupLocation,
+          shippingQuoteTtlSeconds: Math.round(shippingQuoteTtlSeconds.value),
+          shippingMarkupType,
+          shippingMarkupValue: shippingMarkupValue.value,
+          freeShippingEnabled,
+          fallbackShippingEnabled,
+          fallbackShippingFee: fallbackShippingFee.value,
+          defaultPackageWeightKg: defaultPackageWeightKg.value,
+          defaultPackageLengthCm: defaultPackageLengthCm.value,
+          defaultPackageBreadthCm: defaultPackageBreadthCm.value,
+          defaultPackageHeightCm: defaultPackageHeightCm.value,
           updatedBy: req.user?._id || req.user?.id || null,
         },
       },
@@ -182,6 +349,20 @@ export const updatePricingSettings = async (req, res) => {
         legacyTaxRate: Number(updated.taxRate || 0),
         shippingFee: Number(updated.shippingFee || 0),
         freeShippingThreshold: Number(updated.freeShippingThreshold || 0),
+        shippingProvider: updated.shippingProvider,
+        shippingEnabled: Boolean(updated.shippingEnabled),
+        pickupPincode: updated.pickupPincode,
+        pickupLocation: updated.pickupLocation,
+        shippingQuoteTtlSeconds: Number(updated.shippingQuoteTtlSeconds || 300),
+        shippingMarkupType: updated.shippingMarkupType,
+        shippingMarkupValue: Number(updated.shippingMarkupValue || 0),
+        freeShippingEnabled: Boolean(updated.freeShippingEnabled),
+        fallbackShippingEnabled: Boolean(updated.fallbackShippingEnabled),
+        fallbackShippingFee: Number(updated.fallbackShippingFee || 0),
+        defaultPackageWeightKg: Number(updated.defaultPackageWeightKg || 0.5),
+        defaultPackageLengthCm: Number(updated.defaultPackageLengthCm || 30),
+        defaultPackageBreadthCm: Number(updated.defaultPackageBreadthCm || 25),
+        defaultPackageHeightCm: Number(updated.defaultPackageHeightCm || 5),
         taxMode: "per_product",
       },
     });

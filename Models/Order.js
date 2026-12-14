@@ -74,7 +74,7 @@ const orderSchema = new mongoose.Schema(
     // Shipment Fields
     shipmentStatus: {
       type: String,
-      enum: ["pending", "packed", "shipped", "out-for-delivery", "delivered"],
+      enum: ["pending", "packed", "shipped", "out-for-delivery", "delivered", "cancelled", "returned"],
       default: "pending",
     },
     courierName: { type: String, trim: true },
@@ -82,6 +82,29 @@ const orderSchema = new mongoose.Schema(
     expectedDelivery: { type: Date },
     shipmentUpdatedAt: { type: Date },
     deliveredAt: { type: Date },
+
+    // Authoritative Shipping Snapshot (immutable once order created)
+    shippingProvider: { type: String, trim: true, default: "fixed" },
+    shippingQuoteId: { type: String, trim: true, default: null },
+    shippingCourierId: { type: Number, default: null },
+    shippingCourierName: { type: String, trim: true, default: null },
+    shippingBaseRate: { type: Number, default: 0, min: 0 },
+    shippingMarkup: { type: Number, default: 0, min: 0 },
+    shippingChargeWeightKg: { type: Number, default: null, min: 0 },
+    shippingEstimatedDeliveryDays: { type: Number, default: null, min: 0 },
+    shippingDestinationPincode: { type: String, trim: true, default: null },
+    shippingRateFetchedAt: { type: Date, default: null },
+
+    // Shiprocket Fulfillment / Post-Payment Tracking
+    shiprocketOrderId: { type: Number, default: null },
+    shiprocketShipmentId: { type: Number, default: null },
+    shiprocketSyncStatus: {
+      type: String,
+      enum: ["not_applicable", "pending", "synced", "failed"],
+      default: "not_applicable",
+    },
+    shiprocketSyncError: { type: String, trim: true, default: null },
+    shiprocketSyncedAt: { type: Date, default: null },
 
     // Return / Physical Inventory Lifecycle
     returnStatus: {

@@ -120,6 +120,40 @@ const productSchema = new mongoose.Schema(
       enum: ["Available", "Out of Stock", "Discontinued"],
       default: "Available",
     },
+    shipping: {
+      weightKg: {
+        type: Number,
+        default: null,
+        validate: {
+          validator: (v) => v === null || v === undefined || (Number.isFinite(v) && v > 0),
+          message: "Shipping weightKg must be greater than 0",
+        },
+      },
+      lengthCm: {
+        type: Number,
+        default: null,
+        validate: {
+          validator: (v) => v === null || v === undefined || (Number.isFinite(v) && v > 0),
+          message: "Package lengthCm must be greater than 0",
+        },
+      },
+      breadthCm: {
+        type: Number,
+        default: null,
+        validate: {
+          validator: (v) => v === null || v === undefined || (Number.isFinite(v) && v > 0),
+          message: "Package breadthCm must be greater than 0",
+        },
+      },
+      heightCm: {
+        type: Number,
+        default: null,
+        validate: {
+          validator: (v) => v === null || v === undefined || (Number.isFinite(v) && v > 0),
+          message: "Package heightCm must be greater than 0",
+        },
+      },
+    },
     isActive: {
       type: Boolean,
       default: true,

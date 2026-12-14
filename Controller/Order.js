@@ -28,6 +28,16 @@ import {
 } from "../Utils/reservationExpiry.js";
 import { logger } from "../Utils/logger.js";
 import {
+  calculateDynamicShipping,
+  enqueueShiprocketOrderSync,
+  validateShippingQuote,
+} from "../Services/shipping/ShiprocketService.js";
+import {
+  ShippingError,
+  computeCartFingerprint,
+  computeCartShippingMetrics,
+} from "../Services/shipping/shippingUtils.js";
+import {
   isValidObjectId,
   asNonEmptyString,
   escapeRegex,
@@ -188,6 +198,7 @@ const reserveVariantStock = async ({
     productName: prod.name,
     productImage: firstImage,
     taxRuleId: prod.taxRuleId ? String(prod.taxRuleId) : null,
+    shipping: prod.shipping || {},
     variantId: variantObj._id,
     sku: variantObj.sku,
     unitPrice: Number(variantObj.price),
@@ -352,6 +363,7 @@ export const checkoutOrder = async (req, res) => {
     const rawItems = body.items;
     const rawAddressId = body.addressId || body.address;
     const orderCouponCode = asNonEmptyString(body.couponCode);
+    const shippingQuoteIdInput = asNonEmptyString(body.shippingQuoteId);
     const offerIdInput = body.offer;
     const notes = asNonEmptyString(body.notes);
 
@@ -371,6 +383,9 @@ export const checkoutOrder = async (req, res) => {
       "taxRuleId",
       "shippingAmount",
       "shipping_amount",
+      "shippingBaseRate",
+      "shippingMarkup",
+      "shippingCourierId",
       "discount",
       "discountAmount",
       "couponDiscount",
@@ -712,6 +727,40 @@ export const checkoutOrder = async (req, res) => {
             (taxRulesList || []).map((rule) => [String(rule._id), rule])
           );
 
+          // Validate optional shipping quote if provided, then always recalculate authoritative shipping server-side
+          const isDynamicShippingActive =
+            activePricingSettings.shippingEnabled === true &&
+            String(activePricingSettings.shippingProvider || "shiprocket").toLowerCase() ===
+              "shiprocket";
+
+          if (shippingQuoteIdInput && isDynamicShippingActive) {
+            const metricsForQuoteCheck = computeCartShippingMetrics(
+              reservedLines,
+              activePricingSettings
+            );
+            const expectedFingerprint = computeCartFingerprint(
+              metricsForQuoteCheck.lines,
+              addressDoc.pincode
+            );
+            await validateShippingQuote({
+              quoteId: shippingQuoteIdInput,
+              userId: ownerId,
+              cartFingerprint: expectedFingerprint,
+              addressId: addressDoc._id,
+            });
+          }
+
+          const dynamicShipping = await calculateDynamicShipping({
+            userId: ownerId,
+            addressId: addressDoc._id,
+            destinationPincode: addressDoc.pincode,
+            cartLines: reservedLines,
+            discountedSubtotal,
+            settings: activePricingSettings,
+            requestId: req.requestId,
+            saveQuote: false,
+          });
+
           const charges = calculateOrderCharges(
             {
               lines: reservedLines.map((l) => ({
@@ -720,6 +769,7 @@ export const checkoutOrder = async (req, res) => {
                 taxRule: l.taxRuleId ? taxRulesByMap.get(String(l.taxRuleId)) || null : null,
               })),
               discountedSubtotal,
+              dynamicShippingAmount: dynamicShipping.shippingAmount,
               taxRulesById: taxRulesByMap,
               now,
             },
@@ -765,6 +815,29 @@ export const checkoutOrder = async (req, res) => {
           orderShell.total_amount = charges.total_amount;
           orderShell.offer = resolvedOfferId;
           orderShell.couponCode = resolvedCouponCode;
+
+          // Authoritative shipping snapshot preserved on Order
+          orderShell.shippingProvider = dynamicShipping.provider || "fixed";
+          orderShell.shippingQuoteId = shippingQuoteIdInput || dynamicShipping.quoteId || null;
+          orderShell.shippingCourierId = dynamicShipping.courier?.id ?? null;
+          orderShell.shippingCourierName = dynamicShipping.courier?.name || null;
+          orderShell.courierName = dynamicShipping.courier?.name || orderShell.courierName || null;
+          orderShell.shippingBaseRate = Number(dynamicShipping.baseRate || 0);
+          orderShell.shippingMarkup = Number(dynamicShipping.markup || 0);
+          orderShell.shippingChargeWeightKg = dynamicShipping.chargeWeightKg ?? null;
+          orderShell.shippingEstimatedDeliveryDays =
+            dynamicShipping.courier?.estimatedDeliveryDays ?? null;
+          orderShell.shippingDestinationPincode =
+            dynamicShipping.destinationPincode || addressDoc.pincode || null;
+          orderShell.shippingRateFetchedAt = dynamicShipping.fetchedAt || now;
+          if (dynamicShipping.courier?.estimatedDeliveryDays) {
+            orderShell.expectedDelivery = new Date(
+              now.getTime() +
+                Number(dynamicShipping.courier.estimatedDeliveryDays) * 24 * 60 * 60 * 1000
+            );
+          }
+          orderShell.shiprocketSyncStatus =
+            dynamicShipping.provider === "shiprocket" ? "pending" : "not_applicable";
           await orderShell.save({ session: session || undefined });
 
           return {
@@ -796,7 +869,7 @@ export const checkoutOrder = async (req, res) => {
       taxSummary: createdOrder.taxSummary || [],
     });
   } catch (error) {
-    if (error instanceof CheckoutHttpError) {
+    if (error instanceof CheckoutHttpError || error instanceof ShippingError) {
       return res.status(error.statusCode).json({
         success: false,
         message: error.message,
@@ -864,9 +937,6 @@ export const getOrderById = async (req, res) => {
     const [orderObj] = enrichOrderUsers([order]);
     if (!orderObj.address && orderObj.shippingAddress) {
       orderObj.address = orderObj.shippingAddress;
-    }
-    if (!["admin", "super admin"].includes(callerRole)) {
-      delete orderObj.trackingId;
     }
 
     res.json({ success: true, order: orderObj });
@@ -1266,9 +1336,6 @@ export const getAllOrders = async (req, res) => {
       if (!orderObj.address && orderObj.shippingAddress) {
         orderObj.address = orderObj.shippingAddress;
       }
-      if (!isAdmin) {
-        delete orderObj.trackingId;
-      }
       return orderObj;
     });
 
@@ -1423,8 +1490,9 @@ export const confirmOrderPayment = async (orderId, { changedBy = null } = {}) =>
         populate: { path: "product", select: "name price" },
       });
 
-    // Dispatch invoice generation + SMTP delivery asynchronously
+    // Dispatch invoice generation + SMTP delivery asynchronously, and sync Shiprocket fulfillment for paid orders
     enqueueOrderInvoice(orderId);
+    enqueueShiprocketOrderSync(orderId);
 
     return {
       success: true,

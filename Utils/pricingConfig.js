@@ -47,6 +47,41 @@ export const getPricingConfig = () => {
   const restockOnPhysicalReturnRefund =
     String(process.env.RETURN_INVENTORY_RESTOCK_ON_REFUND || "false").toLowerCase() === "true";
 
+  const shippingProvider =
+    String(process.env.SHIPPING_PROVIDER || "shiprocket").trim().toLowerCase() === "fixed"
+      ? "fixed"
+      : "shiprocket";
+  const shippingEnabled =
+    process.env.SHIPPING_ENABLED !== undefined
+      ? String(process.env.SHIPPING_ENABLED).toLowerCase() === "true"
+      : true;
+  const pickupPincode = String(process.env.SHIPROCKET_PICKUP_PINCODE || "641664").trim() || "641664";
+  const pickupLocation = String(process.env.SHIPROCKET_PICKUP_LOCATION || "Palladam").trim() || "Palladam";
+  const shippingQuoteTtlSeconds = Math.max(
+    30,
+    Math.min(3600, Number(process.env.SHIPROCKET_QUOTE_TTL_SECONDS || 300) || 300)
+  );
+  const shippingMarkupType =
+    String(process.env.SHIPPING_MARKUP_TYPE || "flat").trim().toLowerCase() === "percent"
+      ? "percent"
+      : "flat";
+  const shippingMarkupValue = Math.max(0, Number(process.env.SHIPPING_MARKUP_VALUE || 0) || 0);
+  const shippingFreeThresholdEnv = Math.max(
+    0,
+    Number(process.env.SHIPPING_FREE_THRESHOLD ?? process.env.FREE_SHIPPING_THRESHOLD ?? 0) || 0
+  );
+  const freeShippingEnabled =
+    process.env.SHIPPING_FREE_ENABLED !== undefined
+      ? String(process.env.SHIPPING_FREE_ENABLED).toLowerCase() === "true"
+      : shippingFreeThresholdEnv > 0;
+  const fallbackShippingEnabled =
+    String(process.env.SHIPPING_FALLBACK_ENABLED || "false").toLowerCase() === "true";
+  const fallbackShippingFee = Math.max(0, Number(process.env.SHIPPING_FALLBACK_FEE || 0) || 0);
+  const defaultPackageWeightKg = Math.max(0, Number(process.env.DEFAULT_PACKAGE_WEIGHT_KG ?? 0.5) || 0.5);
+  const defaultPackageLengthCm = Math.max(0, Number(process.env.DEFAULT_PACKAGE_LENGTH_CM ?? 30) || 30);
+  const defaultPackageBreadthCm = Math.max(0, Number(process.env.DEFAULT_PACKAGE_BREADTH_CM ?? 25) || 25);
+  const defaultPackageHeightCm = Math.max(0, Number(process.env.DEFAULT_PACKAGE_HEIGHT_CM ?? 5) || 5);
+
   return {
     taxEnabled,
     defaultTaxRuleId: null,
@@ -54,9 +89,23 @@ export const getPricingConfig = () => {
     legacyTaxRate: defaultTaxRate,
     defaultTaxRate,
     taxRate: defaultTaxRate,
-    freeShippingThreshold,
+    freeShippingThreshold: shippingFreeThresholdEnv || freeShippingThreshold,
     defaultShippingFee,
     shippingFee: defaultShippingFee,
+    shippingProvider,
+    shippingEnabled,
+    pickupPincode,
+    pickupLocation,
+    shippingQuoteTtlSeconds,
+    shippingMarkupType,
+    shippingMarkupValue,
+    freeShippingEnabled,
+    fallbackShippingEnabled,
+    fallbackShippingFee,
+    defaultPackageWeightKg,
+    defaultPackageLengthCm,
+    defaultPackageBreadthCm,
+    defaultPackageHeightCm,
     reservationMinutes,
     orderReservationMinutes: reservationMinutes,
     restockOnPhysicalReturnRefund,
@@ -118,6 +167,20 @@ export const getActivePricingSettings = async () => {
     taxRate: envDefaults.defaultTaxRate,
     shippingFee: envDefaults.defaultShippingFee,
     freeShippingThreshold: envDefaults.freeShippingThreshold,
+    shippingProvider: envDefaults.shippingProvider,
+    shippingEnabled: envDefaults.shippingEnabled,
+    pickupPincode: envDefaults.pickupPincode,
+    pickupLocation: envDefaults.pickupLocation,
+    shippingQuoteTtlSeconds: envDefaults.shippingQuoteTtlSeconds,
+    shippingMarkupType: envDefaults.shippingMarkupType,
+    shippingMarkupValue: envDefaults.shippingMarkupValue,
+    freeShippingEnabled: envDefaults.freeShippingEnabled,
+    fallbackShippingEnabled: envDefaults.fallbackShippingEnabled,
+    fallbackShippingFee: envDefaults.fallbackShippingFee,
+    defaultPackageWeightKg: envDefaults.defaultPackageWeightKg,
+    defaultPackageLengthCm: envDefaults.defaultPackageLengthCm,
+    defaultPackageBreadthCm: envDefaults.defaultPackageBreadthCm,
+    defaultPackageHeightCm: envDefaults.defaultPackageHeightCm,
   };
 
   try {
@@ -148,6 +211,13 @@ export const getActivePricingSettings = async () => {
         : fallback.legacyTaxRate;
     const shippingFee = Number(doc.shippingFee);
     const freeShippingThreshold = Number(doc.freeShippingThreshold);
+    const ttl = Number(doc.shippingQuoteTtlSeconds);
+    const markupVal = Number(doc.shippingMarkupValue);
+    const fallbackFee = Number(doc.fallbackShippingFee);
+    const defWeight = Number(doc.defaultPackageWeightKg);
+    const defLen = Number(doc.defaultPackageLengthCm);
+    const defBreadth = Number(doc.defaultPackageBreadthCm);
+    const defHeight = Number(doc.defaultPackageHeightCm);
 
     return {
       taxEnabled: typeof doc.taxEnabled === "boolean" ? doc.taxEnabled : fallback.taxEnabled,
@@ -163,6 +233,56 @@ export const getActivePricingSettings = async () => {
         Number.isFinite(freeShippingThreshold) && freeShippingThreshold >= 0
           ? roundCurrency(freeShippingThreshold)
           : fallback.freeShippingThreshold,
+      shippingProvider:
+        doc.shippingProvider === "fixed" || doc.shippingProvider === "shiprocket"
+          ? doc.shippingProvider
+          : fallback.shippingProvider,
+      shippingEnabled:
+        typeof doc.shippingEnabled === "boolean"
+          ? doc.shippingEnabled
+          : fallback.shippingEnabled,
+      pickupPincode:
+        typeof doc.pickupPincode === "string" && /^[1-9][0-9]{5}$/.test(doc.pickupPincode.trim())
+          ? doc.pickupPincode.trim()
+          : fallback.pickupPincode,
+      pickupLocation:
+        typeof doc.pickupLocation === "string" && doc.pickupLocation.trim()
+          ? doc.pickupLocation.trim()
+          : fallback.pickupLocation,
+      shippingQuoteTtlSeconds:
+        Number.isFinite(ttl) && ttl >= 30 && ttl <= 3600
+          ? Math.round(ttl)
+          : fallback.shippingQuoteTtlSeconds,
+      shippingMarkupType:
+        doc.shippingMarkupType === "percent" || doc.shippingMarkupType === "flat"
+          ? doc.shippingMarkupType
+          : fallback.shippingMarkupType,
+      shippingMarkupValue:
+        Number.isFinite(markupVal) && markupVal >= 0
+          ? roundCurrency(markupVal)
+          : fallback.shippingMarkupValue,
+      freeShippingEnabled:
+        typeof doc.freeShippingEnabled === "boolean"
+          ? doc.freeShippingEnabled
+          : fallback.freeShippingEnabled,
+      fallbackShippingEnabled:
+        typeof doc.fallbackShippingEnabled === "boolean"
+          ? doc.fallbackShippingEnabled
+          : fallback.fallbackShippingEnabled,
+      fallbackShippingFee:
+        Number.isFinite(fallbackFee) && fallbackFee >= 0
+          ? roundCurrency(fallbackFee)
+          : fallback.fallbackShippingFee,
+      defaultPackageWeightKg:
+        Number.isFinite(defWeight) && defWeight >= 0 ? defWeight : fallback.defaultPackageWeightKg,
+      defaultPackageLengthCm:
+        Number.isFinite(defLen) && defLen >= 0 ? defLen : fallback.defaultPackageLengthCm,
+      defaultPackageBreadthCm:
+        Number.isFinite(defBreadth) && defBreadth >= 0
+          ? defBreadth
+          : fallback.defaultPackageBreadthCm,
+      defaultPackageHeightCm:
+        Number.isFinite(defHeight) && defHeight >= 0 ? defHeight : fallback.defaultPackageHeightCm,
     };
   } catch {
     return fallback;
@@ -455,15 +575,52 @@ export const calculateOrderTax = (lines = [], settings = {}, taxRulesByMap = new
 };
 
 /**
- * Store-level shipping fee calculator.
+ * Store-level shipping fee calculator supporting both:
+ *  - Object API: calculateShipping({ discountedSubtotal, dynamicShippingAmount, settings })
+ *  - Legacy scalar API: calculateShipping(discountedSubtotal, settings)
  */
-export const calculateShipping = (discountedSubtotal, settings = {}) => {
-  const base = Math.max(0, Number(discountedSubtotal) || 0);
-  const shippingFee = Math.max(0, Number(settings.shippingFee ?? settings.defaultShippingFee ?? 0) || 0);
-  const freeThreshold = Math.max(0, Number(settings.freeShippingThreshold ?? 0) || 0);
+export const calculateShipping = (inputOrSubtotal, settingsArg = {}) => {
+  const isObjectCall =
+    inputOrSubtotal && typeof inputOrSubtotal === "object" && !Array.isArray(inputOrSubtotal);
 
+  const settings = isObjectCall ? inputOrSubtotal.settings || {} : settingsArg || {};
+  const base = Math.max(
+    0,
+    Number(isObjectCall ? inputOrSubtotal.discountedSubtotal : inputOrSubtotal) || 0
+  );
+  const dynamicShippingAmount = isObjectCall ? inputOrSubtotal.dynamicShippingAmount : undefined;
+
+  const isDynamicActive =
+    settings.shippingEnabled === true &&
+    String(settings.shippingProvider || "shiprocket").toLowerCase() === "shiprocket";
+
+  const freeThreshold = Math.max(0, Number(settings.freeShippingThreshold ?? 0) || 0);
+  const freeEnabled =
+    typeof settings.freeShippingEnabled === "boolean"
+      ? settings.freeShippingEnabled
+      : freeThreshold > 0;
+
+  if (freeEnabled && freeThreshold > 0 && base >= freeThreshold) {
+    return 0;
+  }
+
+  if (isDynamicActive && dynamicShippingAmount !== undefined && dynamicShippingAmount !== null) {
+    const dyn = Number(dynamicShippingAmount);
+    if (Number.isFinite(dyn) && dyn >= 0) {
+      return roundCurrency(dyn);
+    }
+  }
+
+  if (isDynamicActive) {
+    if (settings.fallbackShippingEnabled === true) {
+      return roundCurrency(Math.max(0, Number(settings.fallbackShippingFee || 0) || 0));
+    }
+    // Dynamic shipping requires an authoritative dynamic rate unless fallback is explicitly enabled
+    return 0;
+  }
+
+  const shippingFee = Math.max(0, Number(settings.shippingFee ?? settings.defaultShippingFee ?? 0) || 0);
   if (shippingFee <= 0) return 0;
-  if (freeThreshold > 0 && base >= freeThreshold) return 0;
   return roundCurrency(shippingFee);
 };
 
@@ -489,7 +646,11 @@ export const calculateOrderCharges = (input, settingsOverride = null) => {
           );
 
     const taxResult = calculateOrderTax(input.lines, cfg, input.taxRulesById || new Map(), now);
-    const shippingAmount = calculateShipping(base, cfg);
+    const shippingAmount = calculateShipping({
+      discountedSubtotal: base,
+      dynamicShippingAmount: input.dynamicShippingAmount,
+      settings: cfg,
+    });
     const totalAmount = roundCurrency(base + taxResult.tax_amount + shippingAmount);
 
     return {
