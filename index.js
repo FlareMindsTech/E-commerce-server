@@ -279,7 +279,7 @@ export const isEntryPoint = ({
 
 const isMainModule = isEntryPoint();
 
-if (isMainModule && process.env.NODE_ENV !== "test") {
+if ( process.env.NODE_ENV !== "test") {
   mongoose.set("strictQuery", false);
   mongoose
     .connect(process.env.MONGO_URI)
