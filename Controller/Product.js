@@ -3,6 +3,38 @@ import Color from "../Models/Color.js";
 import Product from "../Models/Product.js";
 import TaxRule from "../Models/TaxRule.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
+import { validatePositiveMeasure } from "../Services/shipping/shippingUtils.js";
+
+const parseAndValidateShippingInput = (rawShipping) => {
+  if (rawShipping === undefined) return { provided: false };
+  let parsed = rawShipping;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return { provided: true, error: "Invalid shipping configuration format" };
+    }
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { provided: true, error: "Invalid shipping configuration object" };
+  }
+
+  const fields = [
+    ["weightKg", "Shipping weight (kg)"],
+    ["lengthCm", "Package length (cm)"],
+    ["breadthCm", "Package breadth (cm)"],
+    ["heightCm", "Package height (cm)"],
+  ];
+  const clean = {};
+  for (const [key, label] of fields) {
+    const res = validatePositiveMeasure(parsed[key], label);
+    if (res.provided && !res.valid) {
+      return { provided: true, error: res.error };
+    }
+    clean[key] = res.provided ? res.value : null;
+  }
+  return { provided: true, shipping: clean };
+};
 import { recordInventoryTransaction } from "../Utils/reservationExpiry.js";
 import {
   isValidObjectId,
@@ -162,6 +194,12 @@ const formatProductForResponse = (product, { includeTaxRule = false } = {}) => {
   const plain = typeof product?.toObject === "function" ? product.toObject() : { ...product };
   const formatted = {
     ...plain,
+    shipping: plain.shipping || {
+      weightKg: null,
+      lengthCm: null,
+      breadthCm: null,
+      heightCm: null,
+    },
     images: Array.isArray(plain.images)
       ? plain.images.map((img) => (typeof img === "object" ? img.url : img))
       : [],
@@ -223,6 +261,22 @@ export const createProduct = async (req, res) => {
         .json({ success: false, message: taxRuleValidation.error });
     }
 
+    const shippingInput = parseAndValidateShippingInput(
+      req.body?.shipping !== undefined
+        ? req.body.shipping
+        : req.body?.shippingWeightKg !== undefined || req.body?.weightKg !== undefined
+          ? {
+              weightKg: req.body?.shippingWeightKg ?? req.body?.weightKg,
+              lengthCm: req.body?.shippingLengthCm ?? req.body?.lengthCm,
+              breadthCm: req.body?.shippingBreadthCm ?? req.body?.breadthCm,
+              heightCm: req.body?.shippingHeightCm ?? req.body?.heightCm,
+            }
+          : undefined
+    );
+    if (shippingInput.error) {
+      return res.status(400).json({ success: false, message: shippingInput.error });
+    }
+
     const existingProduct = await Product.findOne({ name: cleanName, isActive: { $ne: false } });
     if (existingProduct) {
       return res.status(400).json({ success: false, message: "Product name already exists" });
@@ -244,6 +298,7 @@ export const createProduct = async (req, res) => {
     const product = await Product.create({
       category,
       taxRuleId: taxRuleValidation.provided ? taxRuleValidation.taxRuleId : null,
+      ...(shippingInput.provided ? { shipping: shippingInput.shipping } : {}),
       name: cleanName,
       description,
       status: resolvedStatus,
@@ -537,6 +592,25 @@ export const updateProduct = async (req, res) => {
           .json({ success: false, message: taxRuleValidation.error });
       }
       product.taxRuleId = taxRuleValidation.taxRuleId;
+    }
+
+    const shippingUpdateInput = parseAndValidateShippingInput(
+      req.body?.shipping !== undefined
+        ? req.body.shipping
+        : req.body?.shippingWeightKg !== undefined || req.body?.weightKg !== undefined
+          ? {
+              weightKg: req.body?.shippingWeightKg ?? req.body?.weightKg,
+              lengthCm: req.body?.shippingLengthCm ?? req.body?.lengthCm,
+              breadthCm: req.body?.shippingBreadthCm ?? req.body?.breadthCm,
+              heightCm: req.body?.shippingHeightCm ?? req.body?.heightCm,
+            }
+          : undefined
+    );
+    if (shippingUpdateInput.error) {
+      return res.status(400).json({ success: false, message: shippingUpdateInput.error });
+    }
+    if (shippingUpdateInput.provided) {
+      product.shipping = shippingUpdateInput.shipping;
     }
 
     if (category) {

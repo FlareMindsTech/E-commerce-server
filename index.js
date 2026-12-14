@@ -27,6 +27,7 @@ import faqRoutes from "./Routes/Faq.js";
 import settingsRoutes from "./Routes/Settings.js";
 import taxRuleRoutes from "./Routes/TaxRule.js";
 import aboutRoutes from "./Routes/About.js";
+import shippingRoutes from "./Routes/Shipping.js";
 import { ensureDefaultTaxRuleFromLegacySettings } from "./Utils/pricingConfig.js";
 import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
@@ -142,9 +143,11 @@ app.use(
 );
 app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 
-// Global API rate limit (exclude Razorpay webhook so payment notifications are never throttled)
+// Global API rate limit (exclude payment/shipping webhooks so notifications are never throttled)
 app.use("/api", (req, res, next) => {
-  if (req.path === "/payments/webhook") return next();
+  if (req.path === "/payments/webhook" || req.path === "/shipping/webhook/shiprocket") {
+    return next();
+  }
   return apiLimiter(req, res, next);
 });
 
@@ -197,6 +200,7 @@ app.use("/api/faqs", faqRoutes);
 app.use("/api/settings", settingsRoutes);
 app.use("/api/tax-rules", taxRuleRoutes);
 app.use("/api/about", aboutRoutes);
+app.use("/api/shipping", shippingRoutes);
 
 // 404 handler for unknown routes
 app.use((_req, res) => {
