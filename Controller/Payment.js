@@ -34,7 +34,8 @@ export const createPayment = async (req, res) => {
 
     const callerRole = (req.user.role || "").toLowerCase();
     const isAdmin = callerRole === "admin" || callerRole === "super admin";
-    if (!isAdmin && order.user.toString() !== req.user.id.toString()) {
+    const orderOwnerId = String(order.user?._id || order.user || "");
+    if (!isAdmin && orderOwnerId !== String(req.user.id || req.user._id || "")) {
       return res.status(403).json({ message: "Access denied for this order" });
     }
 
@@ -83,12 +84,30 @@ export const createPayment = async (req, res) => {
     const amountInPaise = Math.round(order.total_amount * 100);
 
     // Create Razorpay order using authoritative server order.total_amount
-    const razorpayOrder = await razorpayInstance.orders.create({
-      amount: amountInPaise,
-      currency: "INR",
-      receipt: `order_rcpt_${order._id}`,
-      payment_capture: 1,
-    });
+    let razorpayOrder;
+    try {
+      razorpayOrder = await razorpayInstance.orders.create({
+        amount: amountInPaise,
+        currency: "INR",
+        receipt: `order_rcpt_${order._id}`,
+        payment_capture: 1,
+      });
+    } catch (rzpErr) {
+      const rzpStatus = Number(rzpErr?.statusCode || 0);
+      const rzpDesc = rzpErr?.error?.description || rzpErr?.message || "Razorpay order creation failed";
+      logger.error("razorpay_order_create_failed", {
+        orderId: String(order._id),
+        amountInPaise,
+        statusCode: rzpStatus || undefined,
+        rzpCode: rzpErr?.error?.code || undefined,
+        description: String(rzpDesc).slice(0, 200),
+      });
+      return res.status(rzpStatus === 400 ? 400 : 502).json({
+        success: false,
+        message: rzpStatus === 400 ? rzpDesc : "Payment gateway temporarily unavailable. Please try again.",
+        code: "PAYMENT_GATEWAY_ERROR",
+      });
+    }
 
     // Mark previous uncompleted payment attempts as cancelled rather than deleting audit trail
     if (order.payment && ["created", "failed"].includes(order.payment.status)) {

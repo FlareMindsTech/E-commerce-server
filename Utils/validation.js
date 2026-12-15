@@ -95,7 +95,10 @@ export const handleControllerError = (
     });
   }
   logger.error(context, {
-    message: error?.message || String(error),
+    message:
+      error?.message ||
+      error?.error?.description ||
+      (error && typeof error === "object" ? JSON.stringify(error).slice(0, 300) : String(error)),
     name: error?.name,
   });
   return res.status(500).json({
