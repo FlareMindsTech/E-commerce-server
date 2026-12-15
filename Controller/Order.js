@@ -297,7 +297,7 @@ const reserveCouponUsage = async ({
           status: "reserved",
         },
       ],
-      session ? { session } : {}
+      session ? { session, ordered: true } : {}
     );
     usageDoc = created;
 
@@ -560,7 +560,7 @@ export const checkoutOrder = async (req, res) => {
                 statusDates: { pending_payment: now },
               },
             ],
-            session ? { session } : {}
+            session ? { session, ordered: true } : {}
           );
           createdOrderId = orderShell._id;
 
@@ -803,7 +803,7 @@ export const checkoutOrder = async (req, res) => {
 
           const createdItems = await OrderItem.create(
             orderItemDocs,
-            session ? { session } : {}
+            session ? { session, ordered: true } : {}
           );
           const createdItemIds = createdItems.map((it) => it._id);
 
