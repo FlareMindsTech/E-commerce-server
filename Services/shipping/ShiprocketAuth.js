@@ -109,6 +109,8 @@ const performShiprocketLogin = async ({ requestId = null, reason = "initial" } =
         requestId,
         endpoint: "/auth/login",
         httpStatus: response.status,
+        contentType: response.headers.get("content-type") || undefined,
+        cfRay: response.headers.get("cf-ray") || undefined,
         providerMessage: typeof payload?.message === "string" ? payload.message.slice(0, 160) : undefined,
         errorCode:
           response.status === 401 || response.status === 403
