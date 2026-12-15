@@ -95,6 +95,7 @@ const performShiprocketLogin = async ({ requestId = null, reason = "initial" } =
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
+        "User-Agent": "LabelAadvi-Ecommerce/1.0",
       },
       body: JSON.stringify({ email, password }),
       signal: controller.signal,
@@ -108,6 +109,7 @@ const performShiprocketLogin = async ({ requestId = null, reason = "initial" } =
         requestId,
         endpoint: "/auth/login",
         httpStatus: response.status,
+        providerMessage: typeof payload?.message === "string" ? payload.message.slice(0, 160) : undefined,
         errorCode:
           response.status === 401 || response.status === 403
             ? SHIPPING_ERROR_CODES.AUTH_FAILED

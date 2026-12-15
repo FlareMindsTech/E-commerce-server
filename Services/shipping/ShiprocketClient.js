@@ -59,6 +59,7 @@ const shiprocketRequest = async ({
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
+          "User-Agent": "LabelAadvi-Ecommerce/1.0",
           Authorization: `Bearer ${token}`,
         },
         ...(body !== null && method !== "GET" ? { body: JSON.stringify(body) } : {}),
