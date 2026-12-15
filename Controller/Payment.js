@@ -130,6 +130,7 @@ export const createPayment = async (req, res) => {
       message: "Payment created. Complete payment to confirm order.",
       payment,
       razorpayOrder,
+      razorpayKeyId: process.env.RAZORPAY_KEY_ID || undefined,
     });
   } catch (error) {
     return handleControllerError(res, error, "Create Payment Error");
