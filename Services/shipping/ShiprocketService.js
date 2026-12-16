@@ -570,7 +570,6 @@ export const getAvailableShiprocketCouriers = async ({ requestId = null } = {}) 
   for (const c of rawCouriers) {
     if (!c || typeof c !== "object") continue;
     if (Number(c.blocked) === 1 || c.blocked === true) continue;
-    if (c.status !== undefined && Number(c.status) === 0) continue;
     const id = Number(c.courier_company_id ?? c.id);
     const name = String(c.courier_name || c.name || "").trim();
     if (!Number.isInteger(id) || id <= 0 || !name) continue;
