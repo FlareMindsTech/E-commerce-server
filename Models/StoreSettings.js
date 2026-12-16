@@ -105,6 +105,16 @@ const storeSettingsSchema = new mongoose.Schema(
       default: 5,
       min: [0, "Default height cannot be negative"],
     },
+    courierSelectionMode: {
+      type: String,
+      enum: ["cheapest", "fastest", "admin_selected"],
+      default: "cheapest",
+      trim: true,
+    },
+    allowedCourierIds: {
+      type: [Number],
+      default: [],
+    },
     updatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Admin",

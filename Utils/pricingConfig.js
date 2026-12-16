@@ -81,6 +81,11 @@ export const getPricingConfig = () => {
   const defaultPackageLengthCm = Math.max(0, Number(process.env.DEFAULT_PACKAGE_LENGTH_CM ?? 30) || 30);
   const defaultPackageBreadthCm = Math.max(0, Number(process.env.DEFAULT_PACKAGE_BREADTH_CM ?? 25) || 25);
   const defaultPackageHeightCm = Math.max(0, Number(process.env.DEFAULT_PACKAGE_HEIGHT_CM ?? 5) || 5);
+  const rawSelectionMode = String(process.env.SHIPPING_COURIER_SELECTION || "cheapest").trim().toLowerCase();
+  const courierSelectionMode = ["cheapest", "fastest", "admin_selected"].includes(rawSelectionMode)
+    ? rawSelectionMode
+    : "cheapest";
+  const allowedCourierIds = [];
 
   return {
     taxEnabled,
@@ -106,6 +111,8 @@ export const getPricingConfig = () => {
     defaultPackageLengthCm,
     defaultPackageBreadthCm,
     defaultPackageHeightCm,
+    courierSelectionMode,
+    allowedCourierIds,
     reservationMinutes,
     orderReservationMinutes: reservationMinutes,
     restockOnPhysicalReturnRefund,
@@ -181,6 +188,8 @@ export const getActivePricingSettings = async () => {
     defaultPackageLengthCm: envDefaults.defaultPackageLengthCm,
     defaultPackageBreadthCm: envDefaults.defaultPackageBreadthCm,
     defaultPackageHeightCm: envDefaults.defaultPackageHeightCm,
+    courierSelectionMode: envDefaults.courierSelectionMode,
+    allowedCourierIds: envDefaults.allowedCourierIds,
   };
 
   try {
@@ -283,6 +292,20 @@ export const getActivePricingSettings = async () => {
           : fallback.defaultPackageBreadthCm,
       defaultPackageHeightCm:
         Number.isFinite(defHeight) && defHeight >= 0 ? defHeight : fallback.defaultPackageHeightCm,
+      courierSelectionMode: ["cheapest", "fastest", "admin_selected"].includes(
+        String(doc.courierSelectionMode || "").trim().toLowerCase()
+      )
+        ? String(doc.courierSelectionMode).trim().toLowerCase()
+        : fallback.courierSelectionMode,
+      allowedCourierIds: Array.isArray(doc.allowedCourierIds)
+        ? Array.from(
+            new Set(
+              doc.allowedCourierIds
+                .map((id) => Number(id))
+                .filter((id) => Number.isInteger(id) && id > 0)
+            )
+          )
+        : fallback.allowedCourierIds,
     };
   } catch {
     return fallback;

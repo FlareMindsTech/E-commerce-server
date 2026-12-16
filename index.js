@@ -206,6 +206,7 @@ app.use("/api/settings", settingsRoutes);
 app.use("/api/tax-rules", taxRuleRoutes);
 app.use("/api/about", aboutRoutes);
 app.use("/api/shipping", shippingRoutes);
+app.use("/api/admin/shipping", shippingRoutes);
 
 // 404 handler for unknown routes
 app.use((_req, res) => {

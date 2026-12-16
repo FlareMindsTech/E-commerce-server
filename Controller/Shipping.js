@@ -9,8 +9,11 @@ import {
 } from "../Utils/pricingConfig.js";
 import { asNonEmptyString, escapeRegex, handleControllerError, isValidObjectId } from "../Utils/validation.js";
 import {
+  assignAdminCourierToOrder,
   calculateDynamicShipping,
   createShipmentForPaidOrder,
+  getAvailableShiprocketCouriers,
+  getOrderServiceableCouriers,
   getShiprocketProviderStatus,
   handleShiprocketWebhookEvent,
   testAdminShippingRate,
@@ -256,8 +259,10 @@ export const createShippingQuote = async (req, res) => {
         courier: {
           id: quote.courier?.id ?? null,
           name: quote.courier?.name || "Standard Shipping",
+          rate: quote.baseRate,
           estimatedDeliveryDays: quote.courier?.estimatedDeliveryDays ?? null,
         },
+        finalShippingFee: quote.shippingAmount,
         chargeWeightKg: quote.chargeWeightKg,
         destinationPincode: quote.destinationPincode,
         expiresAt: quote.expiresAt,
@@ -334,6 +339,8 @@ export const getAdminShippingConfig = async (_req, res) => {
         defaultPackageLengthCm: Number(settings.defaultPackageLengthCm || 30),
         defaultPackageBreadthCm: Number(settings.defaultPackageBreadthCm || 25),
         defaultPackageHeightCm: Number(settings.defaultPackageHeightCm || 5),
+        courierSelectionMode: settings.courierSelectionMode || "cheapest",
+        allowedCourierIds: Array.isArray(settings.allowedCourierIds) ? settings.allowedCourierIds : [],
         shippingFee: Number(settings.shippingFee || 0),
       },
     });
@@ -408,5 +415,85 @@ export const shiprocketWebhook = async (req, res) => {
       });
     }
     return handleControllerError(res, error, "Shiprocket Webhook Error");
+  }
+};
+
+/**
+ * Admin: Fetch available Shiprocket couriers with enabled state from StoreSettings
+ * GET /api/shipping/couriers
+ */
+export const getShippingCouriers = async (req, res) => {
+  try {
+    const couriers = await getAvailableShiprocketCouriers({ requestId: req.requestId });
+    return res.status(200).json({
+      success: true,
+      data: couriers,
+    });
+  } catch (error) {
+    if (error instanceof ShippingError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        code: error.code,
+      });
+    }
+    return handleControllerError(res, error, "Get Shiprocket Couriers Error");
+  }
+};
+
+/**
+ * Admin: Fetch approved & serviceable couriers for an existing order
+ * GET /api/shipping/orders/:orderId/couriers
+ */
+export const getOrderCouriers = async (req, res) => {
+  try {
+    if (!isValidObjectId(String(req.params.orderId || ""))) {
+      return res.status(400).json({ success: false, message: "Invalid order ID" });
+    }
+    const result = await getOrderServiceableCouriers(req.params.orderId, {
+      requestId: req.requestId,
+    });
+    return res.status(200).json({
+      success: true,
+      data: result,
+    });
+  } catch (error) {
+    if (error instanceof ShippingError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        code: error.code,
+      });
+    }
+    return handleControllerError(res, error, "Get Order Couriers Error");
+  }
+};
+
+/**
+ * Admin: Assign / re-assign an approved Shiprocket courier to an order (never changes paid customer shipping fee)
+ * POST /api/shipping/orders/:orderId/assign-courier
+ */
+export const assignOrderCourier = async (req, res) => {
+  try {
+    if (!isValidObjectId(String(req.params.orderId || ""))) {
+      return res.status(400).json({ success: false, message: "Invalid order ID" });
+    }
+    const result = await assignAdminCourierToOrder(req.params.orderId, {
+      courierId: req.body?.courierId,
+      requestId: req.requestId,
+    });
+    return res.status(200).json({
+      success: true,
+      data: result,
+    });
+  } catch (error) {
+    if (error instanceof ShippingError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        code: error.code,
+      });
+    }
+    return handleControllerError(res, error, "Assign Order Courier Error");
   }
 };

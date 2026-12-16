@@ -72,6 +72,8 @@ export const getPricingSettings = async (req, res) => {
           defaultPackageLengthCm: Number(settings.defaultPackageLengthCm || 30),
           defaultPackageBreadthCm: Number(settings.defaultPackageBreadthCm || 25),
           defaultPackageHeightCm: Number(settings.defaultPackageHeightCm || 5),
+          courierSelectionMode: settings.courierSelectionMode || "cheapest",
+          allowedCourierIds: Array.isArray(settings.allowedCourierIds) ? settings.allowedCourierIds : [],
         },
       });
     }
@@ -309,6 +311,49 @@ export const updatePricingSettings = async (req, res) => {
       });
     }
 
+    const rawSelectionMode =
+      body.courierSelectionMode !== undefined
+        ? body.courierSelectionMode
+        : body.courierSelection?.mode;
+    const courierSelectionMode =
+      rawSelectionMode !== undefined
+        ? String(rawSelectionMode || "").trim().toLowerCase()
+        : existingSettings.courierSelectionMode || "cheapest";
+    if (!["cheapest", "fastest", "admin_selected"].includes(courierSelectionMode)) {
+      return res.status(400).json({
+        success: false,
+        message: "courierSelectionMode must be cheapest, fastest, or admin_selected",
+      });
+    }
+
+    const rawAllowedIds =
+      body.allowedCourierIds !== undefined
+        ? body.allowedCourierIds
+        : body.courierSelection?.allowedCourierIds;
+    let allowedCourierIds = Array.isArray(existingSettings.allowedCourierIds)
+      ? existingSettings.allowedCourierIds
+      : [];
+    if (rawAllowedIds !== undefined) {
+      if (!Array.isArray(rawAllowedIds)) {
+        return res.status(400).json({
+          success: false,
+          message: "allowedCourierIds must be an array of numeric Shiprocket courier IDs",
+        });
+      }
+      const parsedIds = [];
+      for (const item of rawAllowedIds) {
+        const num = Number(item);
+        if (!Number.isInteger(num) || num <= 0) {
+          return res.status(400).json({
+            success: false,
+            message: "Each allowedCourierIds entry must be a positive integer Shiprocket courier ID",
+          });
+        }
+        parsedIds.push(num);
+      }
+      allowedCourierIds = Array.from(new Set(parsedIds));
+    }
+
     const updated = await StoreSettings.findOneAndUpdate(
       { key: "pricing" },
       {
@@ -333,6 +378,8 @@ export const updatePricingSettings = async (req, res) => {
           defaultPackageLengthCm: defaultPackageLengthCm.value,
           defaultPackageBreadthCm: defaultPackageBreadthCm.value,
           defaultPackageHeightCm: defaultPackageHeightCm.value,
+          courierSelectionMode,
+          allowedCourierIds,
           updatedBy: req.user?._id || req.user?.id || null,
         },
       },
@@ -363,6 +410,8 @@ export const updatePricingSettings = async (req, res) => {
         defaultPackageLengthCm: Number(updated.defaultPackageLengthCm || 30),
         defaultPackageBreadthCm: Number(updated.defaultPackageBreadthCm || 25),
         defaultPackageHeightCm: Number(updated.defaultPackageHeightCm || 5),
+        courierSelectionMode: updated.courierSelectionMode || "cheapest",
+        allowedCourierIds: Array.isArray(updated.allowedCourierIds) ? updated.allowedCourierIds : [],
         taxMode: "per_product",
       },
     });

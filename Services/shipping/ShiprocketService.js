@@ -14,6 +14,7 @@ import {
   checkServiceability,
   createCustomOrder,
   generateLabel,
+  getCourierList,
   trackShipment,
 } from "./ShiprocketClient.js";
 import {
@@ -23,7 +24,7 @@ import {
   assertValidPincode,
   computeCartFingerprint,
   computeCartShippingMetrics,
-  selectCourierFromRates,
+  filterAndSelectCourier,
 } from "./shippingUtils.js";
 
 const buildFallbackResult = ({
@@ -151,13 +152,28 @@ export const calculateDynamicShipping = async ({
     const couriers = payloadData?.available_courier_companies || [];
     const recommendedId = payloadData?.recommended_courier_company_id ?? null;
 
-    const selectedCourier = selectCourierFromRates(
+    const { selectedCourier, rejectionCode } = filterAndSelectCourier({
       couriers,
-      recommendedId,
-      process.env.SHIPPING_COURIER_SELECTION || "cheapest"
-    );
+      recommendedCourierId: recommendedId,
+      mode: activeSettings.courierSelectionMode || process.env.SHIPPING_COURIER_SELECTION || "cheapest",
+      allowedCourierIds: activeSettings.allowedCourierIds || [],
+    });
 
     if (!selectedCourier) {
+      if (rejectionCode === SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER) {
+        logger.warn("shipping_no_allowed_courier", {
+          shippingProvider: "shiprocket",
+          requestId,
+          destinationPincode: cleanDestPin,
+          weightKg: metrics.totalWeightKg,
+        });
+        throw new ShippingError(
+          422,
+          "No approved courier is currently available for this delivery pincode.",
+          SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER
+        );
+      }
+
       logger.warn("shipping_pincode_unserviceable", {
         shippingProvider: "shiprocket",
         requestId,
@@ -230,6 +246,7 @@ export const calculateDynamicShipping = async ({
       courier: {
         id: selectedCourier.courierCompanyId,
         name: selectedCourier.courierName,
+        rate: selectedCourier.rate,
         estimatedDeliveryDays: selectedCourier.estimatedDeliveryDays,
         zone: selectedCourier.zone,
         rating: selectedCourier.rating,
@@ -254,6 +271,7 @@ export const calculateDynamicShipping = async ({
 
     const isOutageOrUnconfigured =
       err?.code !== SHIPPING_ERROR_CODES.PINCODE_NOT_SERVICEABLE &&
+      err?.code !== SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER &&
       err?.code !== SHIPPING_ERROR_CODES.INVALID_PINCODE &&
       err?.code !== SHIPPING_ERROR_CODES.WEIGHT_REQUIRED;
 
@@ -393,13 +411,21 @@ export const testAdminShippingRate = async ({
   const couriers = payloadData?.available_courier_companies || [];
   const recommendedId = payloadData?.recommended_courier_company_id ?? null;
 
-  const selectedCourier = selectCourierFromRates(
+  const { selectedCourier, rejectionCode } = filterAndSelectCourier({
     couriers,
-    recommendedId,
-    process.env.SHIPPING_COURIER_SELECTION || "cheapest"
-  );
+    recommendedCourierId: recommendedId,
+    mode: settings.courierSelectionMode || process.env.SHIPPING_COURIER_SELECTION || "cheapest",
+    allowedCourierIds: settings.allowedCourierIds || [],
+  });
 
   if (!selectedCourier) {
+    if (rejectionCode === SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER) {
+      throw new ShippingError(
+        422,
+        "No approved courier is currently available for this delivery pincode.",
+        SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER
+      );
+    }
     throw new ShippingError(
       422,
       "Delivery is not available for this pincode.",
@@ -488,6 +514,79 @@ export const trackShiprocketShipment = async (shipmentId, opts = {}) =>
 
 export const cancelShiprocketShipment = async (shiprocketOrderIds, opts = {}) =>
   cancelOrders(shiprocketOrderIds, opts);
+
+/**
+ * Fetches dynamic Shiprocket couriers and overlays admin allowlist flags.
+ * Never hardcodes courier names or IDs.
+ */
+export const getAvailableShiprocketCouriers = async ({ requestId = null } = {}) => {
+  const settings = await getActivePricingSettings();
+  if (!hasShiprocketCredentials()) {
+    throw new ShippingError(
+      503,
+      "Shiprocket API credentials are not configured on the backend",
+      SHIPPING_ERROR_CODES.PROVIDER_NOT_CONFIGURED
+    );
+  }
+
+  const allowedSet = new Set(
+    (settings.allowedCourierIds || [])
+      .map((id) => Number(id))
+      .filter((id) => Number.isInteger(id) && id > 0)
+  );
+
+  let rawCouriers = [];
+  try {
+    const res = await getCourierList({ type: "active", requestId });
+    const listCandidate =
+      res?.courier_data ||
+      res?.data?.courier_data ||
+      res?.data?.available_courier_companies ||
+      res?.available_courier_companies ||
+      res?.data ||
+      (Array.isArray(res) ? res : []);
+    if (Array.isArray(listCandidate)) {
+      rawCouriers = listCandidate;
+    }
+  } catch (err) {
+    logger.warn("shiprocket_courier_list_fallback_probe", {
+      requestId,
+      reason: err?.message,
+    });
+    // Fallback to serviceability query if /courierListWithCounts is unavailable for this account tier
+    const srProbe = await checkServiceability(
+      {
+        pickup_postcode: settings.pickupPincode || "641664",
+        delivery_postcode: "600001",
+        cod: 0,
+        weight: Number(settings.defaultPackageWeightKg || 0.5) || 0.5,
+      },
+      { requestId }
+    );
+    rawCouriers = srProbe?.data?.available_courier_companies || [];
+  }
+
+  const dedupedMap = new Map();
+  for (const c of rawCouriers) {
+    if (!c || typeof c !== "object") continue;
+    if (Number(c.blocked) === 1 || c.blocked === true) continue;
+    if (c.status !== undefined && Number(c.status) === 0) continue;
+    const id = Number(c.courier_company_id ?? c.id);
+    const name = String(c.courier_name || c.name || "").trim();
+    if (!Number.isInteger(id) || id <= 0 || !name) continue;
+    if (!dedupedMap.has(id)) {
+      dedupedMap.set(id, {
+        courierId: id,
+        courierName: name,
+        enabled: allowedSet.has(id),
+      });
+    }
+  }
+
+  return Array.from(dedupedMap.values()).sort((a, b) =>
+    a.courierName.localeCompare(b.courierName)
+  );
+};
 
 /**
  * Post-payment idempotent Shiprocket order creation linked by local order._id.
@@ -619,13 +718,62 @@ export const createShipmentForPaidOrder = async (
   };
 
   try {
-    const srOrder = await createCustomOrder(payload, { requestId });
-    const srOrderId = Number(srOrder?.order_id || 0) || null;
-    const srShipmentId = Number(srOrder?.shipment_id || 0) || null;
-    const awb = srOrder?.awb_code ? String(srOrder.awb_code).trim() : null;
-    const courier = srOrder?.courier_name
-      ? String(srOrder.courier_name).trim()
-      : order.shippingCourierName || order.courierName || null;
+    let srOrderId = Number(order.shiprocketOrderId || 0) || null;
+    let srShipmentId = Number(order.shiprocketShipmentId || 0) || null;
+    let awb = order.trackingId ? String(order.trackingId).trim() : null;
+    let courier =
+      order.actualCourierName ||
+      order.shippingCourierName ||
+      order.quotedCourierName ||
+      order.courierName ||
+      null;
+    let actualCourierId =
+      Number(order.actualCourierId || order.shippingCourierId || order.quotedCourierId || 0) || null;
+    let actualCourierCost =
+      order.actualCourierCost !== null && order.actualCourierCost !== undefined
+        ? Number(order.actualCourierCost)
+        : Number(order.quotedCourierRate || order.shippingBaseRate || 0);
+    let syncWarning = null;
+
+    if (!srOrderId) {
+      const srOrder = await createCustomOrder(payload, { requestId });
+      srOrderId = Number(srOrder?.order_id || 0) || null;
+      srShipmentId = Number(srOrder?.shipment_id || 0) || null;
+      awb = srOrder?.awb_code ? String(srOrder.awb_code).trim() : awb;
+      if (srOrder?.courier_name) courier = String(srOrder.courier_name).trim();
+    }
+
+    const targetCourierId = Number(
+      order.shippingCourierId || order.quotedCourierId || actualCourierId || 0
+    );
+
+    if (!awb && srShipmentId && targetCourierId > 0) {
+      try {
+        const awbRes = await assignAWB(
+          { shipment_id: srShipmentId, courier_id: targetCourierId },
+          { requestId }
+        );
+        const awbData = awbRes?.response?.data || awbRes?.data || awbRes || {};
+        if (awbData?.awb_code) {
+          awb = String(awbData.awb_code).trim();
+        }
+        if (awbData?.courier_name) {
+          courier = String(awbData.courier_name).trim();
+        }
+        actualCourierId = targetCourierId;
+      } catch (awbErr) {
+        syncWarning = `Quoted courier (${courier || targetCourierId}) could not be auto-assigned: ${
+          awbErr?.message || "Unavailable"
+        }. Assign another approved courier from Admin Billing.`;
+        logger.warn("shiprocket_quoted_courier_awb_failed", {
+          shippingProvider: "shiprocket",
+          requestId,
+          orderId: String(order._id),
+          targetCourierId,
+          error: awbErr?.message,
+        });
+      }
+    }
 
     await Order.findByIdAndUpdate(order._id, {
       $set: {
@@ -633,8 +781,12 @@ export const createShipmentForPaidOrder = async (
         ...(srShipmentId ? { shiprocketShipmentId: srShipmentId } : {}),
         ...(awb ? { trackingId: awb } : {}),
         ...(courier ? { courierName: courier } : {}),
+        ...(awb && actualCourierId ? { actualCourierId } : {}),
+        ...(awb && courier ? { actualCourierName: courier } : {}),
+        ...(awb ? { actualCourierCost } : {}),
+        ...(syncWarning ? { courierReassignedWarning: syncWarning } : {}),
         shiprocketSyncStatus: "synced",
-        shiprocketSyncError: null,
+        shiprocketSyncError: syncWarning,
         shiprocketSyncedAt: new Date(),
       },
     });
@@ -645,6 +797,7 @@ export const createShipmentForPaidOrder = async (
       orderId: String(order._id),
       shiprocketOrderId: srOrderId,
       shiprocketShipmentId: srShipmentId,
+      assignedCourierId: actualCourierId,
     });
 
     return {
@@ -653,6 +806,8 @@ export const createShipmentForPaidOrder = async (
       shiprocketShipmentId: srShipmentId,
       trackingId: awb,
       courierName: courier,
+      actualCourierId: awb ? actualCourierId : null,
+      warning: syncWarning,
     };
   } catch (err) {
     await Order.findByIdAndUpdate(order._id, {
@@ -825,4 +980,172 @@ export const handleShiprocketWebhookEvent = async ({ headers = {}, body = {}, re
   });
 
   return { received: true, orderId: String(order._id) };
+};
+
+/**
+ * Admin: Returns live Shiprocket serviceable couriers filtered to Admin-approved couriers for a specific order.
+ */
+export const getOrderServiceableCouriers = async (orderId, { requestId = null } = {}) => {
+  const order = await Order.findById(orderId)
+    .populate({
+      path: "orderItems",
+      populate: { path: "product", select: "name shipping" },
+    })
+    .lean();
+  if (!order) {
+    throw new ShippingError(404, "Order not found", SHIPPING_ERROR_CODES.QUOTE_INVALID);
+  }
+
+  const settings = await getActivePricingSettings();
+  if (!hasShiprocketCredentials()) {
+    throw new ShippingError(
+      503,
+      "Shiprocket API credentials are not configured on the backend",
+      SHIPPING_ERROR_CODES.PROVIDER_NOT_CONFIGURED
+    );
+  }
+
+  const destPin = assertValidPincode(
+    order.shippingDestinationPincode || order.shippingAddress?.pincode,
+    "destination pincode"
+  );
+  const pickupPin = assertValidPincode(settings.pickupPincode || "641664", "pickup pincode");
+  const weightKg = Number(order.shippingChargeWeightKg || settings.defaultPackageWeightKg || 0.5) || 0.5;
+
+  const srRes = await checkServiceability(
+    {
+      pickup_postcode: pickupPin,
+      delivery_postcode: destPin,
+      cod: 0,
+      weight: weightKg,
+      declared_value: roundCurrency(order.subtotal || order.total_amount || 0),
+    },
+    { requestId }
+  );
+
+  const payloadData = srRes?.data || srRes || {};
+  const couriers = payloadData?.available_courier_companies || [];
+  const recommendedId = payloadData?.recommended_courier_company_id ?? null;
+
+  const { approvedCouriers } = filterAndSelectCourier({
+    couriers,
+    recommendedCourierId: recommendedId,
+    mode: settings.courierSelectionMode || "cheapest",
+    allowedCourierIds: settings.allowedCourierIds || [],
+  });
+
+  return {
+    orderId: String(order._id),
+    quotedCourierId: order.quotedCourierId ?? order.shippingCourierId ?? null,
+    quotedCourierName: order.quotedCourierName ?? order.shippingCourierName ?? null,
+    quotedCourierRate: Number(order.quotedCourierRate ?? order.shippingBaseRate ?? 0),
+    customerShippingFee: Number(order.customerShippingFee ?? order.shipping_amount ?? 0),
+    actualCourierId: order.actualCourierId ?? null,
+    actualCourierName: order.actualCourierName ?? null,
+    actualCourierCost:
+      order.actualCourierCost !== null && order.actualCourierCost !== undefined
+        ? Number(order.actualCourierCost)
+        : null,
+    eligibleCouriers: approvedCouriers,
+  };
+};
+
+/**
+ * Admin: Assigns or re-assigns an approved, serviceable Shiprocket courier to a paid order.
+ * Customer paid shipping fee (`shipping_amount`, `customerShippingFee`) remains strictly immutable.
+ */
+export const assignAdminCourierToOrder = async (
+  orderId,
+  { courierId, requestId = null } = {}
+) => {
+  const numericCourierId = Number(courierId);
+  if (!Number.isInteger(numericCourierId) || numericCourierId <= 0) {
+    throw new ShippingError(
+      400,
+      "Valid numeric courierId is required",
+      SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER
+    );
+  }
+
+  let order = await Order.findById(orderId).populate("payment");
+  if (!order) {
+    throw new ShippingError(404, "Order not found", SHIPPING_ERROR_CODES.QUOTE_INVALID);
+  }
+
+  const isPaidOrder =
+    order.payment?.status === "paid" ||
+    ["confirmed", "processing", "shipped", "delivered"].includes(order.status);
+  if (!isPaidOrder) {
+    throw new ShippingError(
+      400,
+      "Cannot assign courier before payment confirmation",
+      SHIPPING_ERROR_CODES.PROVIDER_UNAVAILABLE
+    );
+  }
+
+  const { eligibleCouriers } = await getOrderServiceableCouriers(orderId, { requestId });
+  const chosen = eligibleCouriers.find((c) => Number(c.courierCompanyId) === numericCourierId);
+  if (!chosen) {
+    throw new ShippingError(
+      400,
+      "Selected courier is either not approved by admin or not serviceable for this destination.",
+      SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER
+    );
+  }
+
+  if (!order.shiprocketOrderId || !order.shiprocketShipmentId) {
+    const syncRes = await createShipmentForPaidOrder(orderId, { requestId, forceRetry: true });
+    order = await Order.findById(orderId);
+    if (!order?.shiprocketShipmentId && !syncRes?.shiprocketShipmentId) {
+      throw new ShippingError(
+        502,
+        "Shiprocket shipment ID is not available for AWB assignment",
+        SHIPPING_ERROR_CODES.PROVIDER_UNAVAILABLE
+      );
+    }
+  }
+
+  const shipmentId = Number(order.shiprocketShipmentId);
+  const awbRes = await assignAWB(
+    { shipment_id: shipmentId, courier_id: numericCourierId },
+    { requestId }
+  );
+  const awbData = awbRes?.response?.data || awbRes?.data || awbRes || {};
+  const awb = awbData?.awb_code ? String(awbData.awb_code).trim() : order.trackingId || null;
+  const resolvedName = awbData?.courier_name
+    ? String(awbData.courier_name).trim()
+    : chosen.courierName;
+
+  const quotedId = order.quotedCourierId ?? order.shippingCourierId ?? null;
+  const quotedName = order.quotedCourierName ?? order.shippingCourierName ?? null;
+  const quotedRate = Number(order.quotedCourierRate ?? order.shippingBaseRate ?? 0);
+  const actualCost = roundCurrency(chosen.rate);
+  const isDifferentCourier = quotedId !== null && Number(quotedId) !== numericCourierId;
+  const warningMsg = isDifferentCourier
+    ? `Reassigned from ${quotedName || quotedId} (quoted ₹${quotedRate}) to ${resolvedName} (actual ₹${actualCost}). Customer paid shipping fee remains unchanged.`
+    : null;
+
+  await Order.findByIdAndUpdate(order._id, {
+    $set: {
+      ...(awb ? { trackingId: awb } : {}),
+      courierName: resolvedName,
+      actualCourierId: numericCourierId,
+      actualCourierName: resolvedName,
+      actualCourierCost: actualCost,
+      courierReassignedWarning: warningMsg,
+      shiprocketSyncStatus: "synced",
+      shiprocketSyncError: null,
+      shiprocketSyncedAt: new Date(),
+    },
+  });
+
+  return {
+    orderId: String(order._id),
+    actualCourierId: numericCourierId,
+    actualCourierName: resolvedName,
+    actualCourierCost: actualCost,
+    trackingId: awb,
+    customerShippingFee: Number(order.customerShippingFee ?? order.shipping_amount ?? 0),
+    warning: warningMsg,
+  };
 };

@@ -23,7 +23,7 @@ export const createPayment = async (req, res) => {
 
     if (!isValidObjectId(String(orderId || ""))) {
       return res.status(400).json({ message: "Valid orderId is required" });
-    }
+    } 
 
     if (!ALLOWED_METHODS.includes(method)) {
       return res.status(400).json({ message: "Invalid payment method" });

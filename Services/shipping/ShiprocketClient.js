@@ -242,3 +242,13 @@ export const cancelOrders = async (ids = [], { requestId = null } = {}) => {
     requestId,
   });
 };
+
+export const getCourierList = async ({ type = "active", requestId = null } = {}) => {
+  return shiprocketRequest({
+    method: "GET",
+    endpoint: "/courier/courierListWithCounts",
+    query: type ? { type } : {},
+    requestId,
+    meta: { action: "courier_list" },
+  });
+};

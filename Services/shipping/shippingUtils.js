@@ -6,6 +6,7 @@ export const SHIPPING_ERROR_CODES = Object.freeze({
   PROVIDER_UNAVAILABLE: "SHIPPING_PROVIDER_UNAVAILABLE",
   AUTH_FAILED: "SHIPPING_AUTH_FAILED",
   PINCODE_NOT_SERVICEABLE: "PINCODE_NOT_SERVICEABLE",
+  NO_ALLOWED_COURIER: "NO_ALLOWED_COURIER",
   QUOTE_EXPIRED: "SHIPPING_QUOTE_EXPIRED",
   QUOTE_INVALID: "SHIPPING_QUOTE_INVALID",
   WEIGHT_REQUIRED: "SHIPPING_WEIGHT_REQUIRED",
@@ -199,17 +200,25 @@ const parseEstimatedDays = (courier = {}) => {
 };
 
 /**
- * Deterministic courier selection from Shiprocket available_courier_companies list.
- * Supports strategy: "cheapest" (default), "fastest", "recommended".
+ * Filters Shiprocket serviceable couriers against admin-approved courier IDs BEFORE selecting,
+ * then chooses deterministically by mode ("cheapest", "fastest", "admin_selected", "recommended").
  */
-export const selectCourierFromRates = (
+export const filterAndSelectCourier = ({
   couriers = [],
   recommendedCourierId = null,
-  strategy = process.env.SHIPPING_COURIER_SELECTION || "cheapest"
-) => {
-  if (!Array.isArray(couriers) || couriers.length === 0) return null;
+  mode = process.env.SHIPPING_COURIER_SELECTION || "cheapest",
+  allowedCourierIds = [],
+} = {}) => {
+  if (!Array.isArray(couriers) || couriers.length === 0) {
+    return {
+      selectedCourier: null,
+      approvedCouriers: [],
+      allEligibleCouriers: [],
+      rejectionCode: SHIPPING_ERROR_CODES.PINCODE_NOT_SERVICEABLE,
+    };
+  }
 
-  const eligible = couriers
+  const allEligible = couriers
     .filter((c) => {
       if (!c || typeof c !== "object") return false;
       if (Number(c.blocked) === 1 || c.blocked === true) return false;
@@ -245,11 +254,51 @@ export const selectCourierFromRates = (
       };
     });
 
-  if (eligible.length === 0) return null;
+  if (allEligible.length === 0) {
+    return {
+      selectedCourier: null,
+      approvedCouriers: [],
+      allEligibleCouriers: [],
+      rejectionCode: SHIPPING_ERROR_CODES.PINCODE_NOT_SERVICEABLE,
+    };
+  }
 
-  const cleanStrategy = String(strategy || "cheapest").trim().toLowerCase();
+  const cleanStrategy = String(mode || "cheapest").trim().toLowerCase();
+  const normalizedAllowedIds = Array.isArray(allowedCourierIds)
+    ? Array.from(
+        new Set(
+          allowedCourierIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+        )
+      )
+    : [];
 
-  eligible.sort((a, b) => {
+  const enforceAllowlist = cleanStrategy === "admin_selected" || normalizedAllowedIds.length > 0;
+  let pool = allEligible;
+
+  if (enforceAllowlist) {
+    if (normalizedAllowedIds.length === 0) {
+      return {
+        selectedCourier: null,
+        approvedCouriers: [],
+        allEligibleCouriers: allEligible,
+        rejectionCode: SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER,
+      };
+    }
+    const allowedSet = new Set(normalizedAllowedIds);
+    pool = allEligible.filter(
+      (c) => c.courierCompanyId !== null && allowedSet.has(Number(c.courierCompanyId))
+    );
+    if (pool.length === 0) {
+      return {
+        selectedCourier: null,
+        approvedCouriers: [],
+        allEligibleCouriers: allEligible,
+        rejectionCode: SHIPPING_ERROR_CODES.NO_ALLOWED_COURIER,
+      };
+    }
+  }
+
+  const sorted = [...pool].sort((a, b) => {
     if (cleanStrategy === "recommended") {
       if (a.recommended !== b.recommended) return a.recommended ? -1 : 1;
       const rDiff = (b.rating || 0) - (a.rating || 0);
@@ -261,7 +310,7 @@ export const selectCourierFromRates = (
       if (aDays !== bDays) return aDays - bDays;
       if (a.rate !== b.rate) return a.rate - b.rate;
     } else {
-      // Default: cheapest valid serviceable courier
+      // "cheapest" or "admin_selected" picks lowest valid rate among approved serviceable couriers
       if (a.rate !== b.rate) return a.rate - b.rate;
       const aDays = a.estimatedDeliveryDays ?? 999;
       const bDays = b.estimatedDeliveryDays ?? 999;
@@ -270,8 +319,29 @@ export const selectCourierFromRates = (
     return (a.courierCompanyId || 0) - (b.courierCompanyId || 0);
   });
 
-  return eligible[0];
+  return {
+    selectedCourier: sorted[0],
+    approvedCouriers: sorted,
+    allEligibleCouriers: allEligible,
+    rejectionCode: null,
+  };
 };
+
+/**
+ * Deterministic courier selection helper (wraps filterAndSelectCourier for callers expecting courier | null).
+ */
+export const selectCourierFromRates = (
+  couriers = [],
+  recommendedCourierId = null,
+  strategy = process.env.SHIPPING_COURIER_SELECTION || "cheapest",
+  allowedCourierIds = []
+) =>
+  filterAndSelectCourier({
+    couriers,
+    recommendedCourierId,
+    mode: strategy,
+    allowedCourierIds,
+  }).selectedCourier;
 
 /**
  * Applies configured store markup (flat INR or percentage) and optional free shipping threshold

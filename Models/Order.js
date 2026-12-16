@@ -95,6 +95,16 @@ const orderSchema = new mongoose.Schema(
     shippingDestinationPincode: { type: String, trim: true, default: null },
     shippingRateFetchedAt: { type: Date, default: null },
 
+    // Quoted vs Actual Courier Fulfillment Tracking (customerShippingFee remains immutable after payment)
+    quotedCourierId: { type: Number, default: null },
+    quotedCourierName: { type: String, trim: true, default: null },
+    quotedCourierRate: { type: Number, default: 0, min: 0 },
+    customerShippingFee: { type: Number, default: 0, min: 0 },
+    actualCourierId: { type: Number, default: null },
+    actualCourierName: { type: String, trim: true, default: null },
+    actualCourierCost: { type: Number, default: null, min: 0 },
+    courierReassignedWarning: { type: String, trim: true, default: null },
+
     // Shiprocket Fulfillment / Post-Payment Tracking
     shiprocketOrderId: { type: Number, default: null },
     shiprocketShipmentId: { type: Number, default: null },

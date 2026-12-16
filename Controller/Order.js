@@ -824,6 +824,10 @@ export const checkoutOrder = async (req, res) => {
           orderShell.courierName = dynamicShipping.courier?.name || orderShell.courierName || null;
           orderShell.shippingBaseRate = Number(dynamicShipping.baseRate || 0);
           orderShell.shippingMarkup = Number(dynamicShipping.markup || 0);
+          orderShell.quotedCourierId = dynamicShipping.courier?.id ?? null;
+          orderShell.quotedCourierName = dynamicShipping.courier?.name || null;
+          orderShell.quotedCourierRate = Number(dynamicShipping.baseRate || 0);
+          orderShell.customerShippingFee = Number(charges.shipping_amount || 0);
           orderShell.shippingChargeWeightKg = dynamicShipping.chargeWeightKg ?? null;
           orderShell.shippingEstimatedDeliveryDays =
             dynamicShipping.courier?.estimatedDeliveryDays ?? null;
