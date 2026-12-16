@@ -516,8 +516,8 @@ export const cancelShiprocketShipment = async (shiprocketOrderIds, opts = {}) =>
   cancelOrders(shiprocketOrderIds, opts);
 
 /**
- * Fetches dynamic Shiprocket couriers and overlays admin allowlist flags.
- * Never hardcodes courier names or IDs.
+ * Fetches complete Shiprocket master courier list (/courier/courierListWithCounts?type=all)
+ * and overlays admin allowlist flags. Never hardcodes courier names or IDs.
  */
 export const getAvailableShiprocketCouriers = async ({ requestId = null } = {}) => {
   const settings = await getActivePricingSettings();
@@ -535,56 +535,52 @@ export const getAvailableShiprocketCouriers = async ({ requestId = null } = {}) 
       .filter((id) => Number.isInteger(id) && id > 0)
   );
 
-  let rawCouriers = [];
-  try {
-    const res = await getCourierList({ type: "active", requestId });
-    const listCandidate =
-      res?.courier_data ||
-      res?.data?.courier_data ||
-      res?.data?.available_courier_companies ||
-      res?.available_courier_companies ||
-      res?.data ||
-      (Array.isArray(res) ? res : []);
-    if (Array.isArray(listCandidate)) {
-      rawCouriers = listCandidate;
-    }
-  } catch (err) {
-    logger.warn("shiprocket_courier_list_fallback_probe", {
-      requestId,
-      reason: err?.message,
-    });
-    // Fallback to serviceability query if /courierListWithCounts is unavailable for this account tier
-    const srProbe = await checkServiceability(
-      {
-        pickup_postcode: settings.pickupPincode || "641664",
-        delivery_postcode: "600001",
-        cod: 0,
-        weight: Number(settings.defaultPackageWeightKg || 0.5) || 0.5,
-      },
-      { requestId }
-    );
-    rawCouriers = srProbe?.data?.available_courier_companies || [];
-  }
+  const res = await getCourierList({ type: "all", requestId });
+  const listCandidate =
+    res?.courier_data ||
+    res?.data?.courier_data ||
+    res?.data ||
+    (Array.isArray(res) ? res : []);
+  const rawCouriers = Array.isArray(listCandidate) ? listCandidate : [];
+  const totalCourierCount = Number(res?.total_courier_count ?? rawCouriers.length) || rawCouriers.length;
 
   const dedupedMap = new Map();
   for (const c of rawCouriers) {
     if (!c || typeof c !== "object") continue;
-    if (Number(c.blocked) === 1 || c.blocked === true) continue;
     const id = Number(c.courier_company_id ?? c.id);
     const name = String(c.courier_name || c.name || "").trim();
     if (!Number.isInteger(id) || id <= 0 || !name) continue;
     if (!dedupedMap.has(id)) {
       dedupedMap.set(id, {
         courierId: id,
+        courier_company_id: id,
         courierName: name,
+        masterCompany: c.master_company ? String(c.master_company).trim() : null,
         enabled: allowedSet.has(id),
       });
     }
   }
 
-  return Array.from(dedupedMap.values()).sort((a, b) =>
+  const couriers = Array.from(dedupedMap.values()).sort((a, b) =>
     a.courierName.localeCompare(b.courierName)
   );
+
+  logger.info("shiprocket_master_couriers_loaded", {
+    shippingProvider: "shiprocket",
+    requestId,
+    endpoint: "/courier/courierListWithCounts",
+    queryType: "all",
+    totalCourierCount,
+    returnedCount: couriers.length,
+  });
+
+  return {
+    couriers,
+    totalCourierCount,
+    returnedCount: couriers.length,
+    sourceEndpoint: "/courier/courierListWithCounts",
+    queryType: "all",
+  };
 };
 
 /**

@@ -424,10 +424,16 @@ export const shiprocketWebhook = async (req, res) => {
  */
 export const getShippingCouriers = async (req, res) => {
   try {
-    const couriers = await getAvailableShiprocketCouriers({ requestId: req.requestId });
+    const result = await getAvailableShiprocketCouriers({ requestId: req.requestId });
     return res.status(200).json({
       success: true,
-      data: couriers,
+      data: result.couriers,
+      meta: {
+        totalCourierCount: result.totalCourierCount,
+        returnedCount: result.returnedCount,
+        sourceEndpoint: result.sourceEndpoint,
+        queryType: result.queryType,
+      },
     });
   } catch (error) {
     if (error instanceof ShippingError) {
