@@ -108,9 +108,9 @@ export const generateInvoicePDF = async (order) => {
     doc.fontSize(12)
       .fillColor(primary)
       .text(`Invoice No: INV-${order._id}`, 380, boxY + 15)
-      .text(`Date: ${new Date().toLocaleDateString()}`, 380, boxY + 45);
+      .text(`Date: ${new Date(order.paidAt || order.createdAt || Date.now()).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })}`, 380, boxY + 45);
 
-    doc.moveDown(5);
+    doc.y = boxY + 90;
 
     // ---------------- BILL TO BOX ----------------
     let customerBoxY = doc.y;
@@ -130,7 +130,7 @@ export const generateInvoicePDF = async (order) => {
     doc.fontSize(11).fillColor("#333")
       .text(addressText, rightX, customerBoxY + 55, { width: 220, align: "left" });
 
-    doc.moveDown(6);
+    doc.y = customerBoxY + 130;
 
     // ---------------- ORDER DETAILS CARD ----------------
     let detailsBoxY = doc.y;
@@ -186,47 +186,69 @@ export const generateInvoicePDF = async (order) => {
       const total = price * qty;
       subtotal += total;
 
-      doc.text(String(index + 1), col0, rowY)
-        .text(productName, col1, rowY)
-        .text(price, col2, rowY)
-        .text(qty, col3, rowY)
-        .text(total, col4, rowY);
+      const details = [
+        item.size && `Size: ${item.size}`,
+        item.color && `Colour: ${item.color}`,
+        item.hsnCodeSnapshot && `HSN: ${item.hsnCodeSnapshot}`,
+      ].filter(Boolean).join("  ");
+      const nameWidth = col2 - col1 - 10;
+      doc.fontSize(12);
+      const nameHeight = doc.heightOfString(productName, { width: nameWidth });
+      doc.fontSize(9);
+      const detailHeight = details ? doc.heightOfString(details, { width: nameWidth }) : 0;
+      const rowHeight = nameHeight + detailHeight + 8;
 
-      rowY += 22;
+      if (rowY + rowHeight > doc.page.height - 60) {
+        doc.addPage();
+        rowY = 50;
+      }
+
+      doc.fontSize(12).fillColor("#111")
+        .text(String(index + 1), col0, rowY)
+        .text(productName, col1, rowY, { width: nameWidth })
+        .text(Number(price).toFixed(2), col2, rowY)
+        .text(String(qty), col3, rowY)
+        .text(total.toFixed(2), col4, rowY);
+      if (details) {
+        doc.fontSize(9).fillColor("#555").text(details, col1, rowY + nameHeight, { width: nameWidth });
+      }
+
+      rowY += rowHeight;
       doc.strokeColor("#E5E7EB").moveTo(40, rowY).lineTo(550, rowY).stroke();
+      rowY += 8;
     });
 
-    doc.y = rowY + 30;
+    doc.y = rowY + 12;
 
-    // ---------------- TOTAL BOX (NO GST) ----------------
-    const totalY = doc.y;
+    // ---------------- TOTAL BOX ----------------
     const finalTotal = order.total_amount !== undefined ? Number(order.total_amount) : subtotal;
-    const discount = subtotal - finalTotal;
+    const discount = Number(order.couponDiscount || 0);
+    const shipping = Number(order.shipping_amount || 0);
+    const tax = Number(order.tax_amount || 0);
 
-    const hasDiscount = discount > 0.01; // Avoid floating point epsilon issues
-    const totalBoxHeight = hasDiscount ? 95 : 70;
+    const lines = [[`Subtotal: Rs ${subtotal.toFixed(2)}`, "#111"]];
+    if (discount > 0) lines.push([`Discount: - Rs ${discount.toFixed(2)}`, "red"]);
+    if (shipping > 0) lines.push([`Shipping: Rs ${shipping.toFixed(2)}`, "#111"]);
+    if (tax > 0) lines.push([`Tax: Rs ${tax.toFixed(2)}`, "#111"]);
 
-    doc.roundedRect(300, totalY, 260, totalBoxHeight, 10).fill("#F8F9FF");
-
-    doc.fillColor("#111")
-      .fontSize(12)
-      .text(`Subtotal: Rs ${subtotal.toFixed(2)}`, 320, totalY + 15);
-
-    if (hasDiscount) {
-      doc.fillColor("red")
-        .text(`Discount: - Rs ${discount.toFixed(2)}`, 320, totalY + 35);
-
-      doc.fontSize(14)
-        .fillColor("#000")
-        .text(`Grand Total: RS ${finalTotal.toFixed(2)}`, 320, totalY + 60);
-    } else {
-      doc.fontSize(14)
-        .fillColor("#000")
-        .text(`Grand Total: RS ${finalTotal.toFixed(2)}`, 320, totalY + 40);
+    const totalBoxHeight = 50 + lines.length * 20;
+    if (doc.y + totalBoxHeight > doc.page.height - 95) {
+      doc.addPage();
+      doc.y = 50;
     }
+    const totalY = doc.y;
+    doc.roundedRect(300, totalY, 260, totalBoxHeight, 10).fill("#F8F9FF");
+    doc.fontSize(12);
+    lines.forEach(([label, color], i) => {
+      doc.fillColor(color).text(label, 320, totalY + 15 + i * 20);
+    });
+    doc.fontSize(14)
+      .fillColor("#000")
+      .text(`Grand Total: Rs ${finalTotal.toFixed(2)}`, 320, totalY + 20 + lines.length * 20);
+    doc.x = 45;
 
     // ---------------- FOOTER ----------------
-    doc.moveDown(5);
+    doc.y = totalY + totalBoxHeight + 20;
 
     doc.fontSize(10)
       .fillColor("#666")

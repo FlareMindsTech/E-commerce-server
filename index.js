@@ -308,6 +308,13 @@ if ( process.env.NODE_ENV !== "test") {
         // Ignore if legacy index does not exist
       }
       try {
+        // Replaced by an index that includes size and colour; the old one blocks a second size of the same item
+        const { default: CartItem } = await import("./Models/CartItem.js");
+        await CartItem.collection.dropIndex("user_1_product_1_variant_1").catch(() => {});
+      } catch {
+        // Ignore if legacy index does not exist
+      }
+      try {
         await ensureDefaultTaxRuleFromLegacySettings();
       } catch (taxMigErr) {
         logger.error("Failed to migrate legacy tax settings", { error: taxMigErr?.message });

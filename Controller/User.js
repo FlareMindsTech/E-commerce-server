@@ -5,6 +5,7 @@ import Order from "../Models/Order.js";
 import { sendEmail, isEmailConfigured } from "../Utils/sendEmail.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
 import { logger } from "../Utils/logger.js";
+import { hasAdminPermission } from "../Utils/adminPermissions.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -269,6 +270,7 @@ export const resetPassword = async (req, res) => {
     }
 
     user.password = password;
+    user.passwordChangedAt = new Date();
     user.resetPasswordToken = undefined;
     user.resetPasswordExpire = undefined;
     await user.save();
@@ -326,7 +328,7 @@ export const getAllUsers = async (req, res) => {
     });
 
     const [users, total] = await Promise.all([
-      User.find(query).select("-password").sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      User.find(query).select("-password -resetPasswordToken -resetPasswordExpire").sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
       User.countDocuments(query),
     ]);
 
@@ -337,14 +339,23 @@ export const getAllUsers = async (req, res) => {
         {
           $match: {
             user: { $in: userIds },
-            status: { $nin: ["cancelled", "expired"] },
+            status: {
+              $nin: ["pending_payment", "pending", "cancelled", "expired", "refunded"],
+            },
           },
         },
         {
           $group: {
             _id: "$user",
             totalOrders: { $sum: 1 },
-            totalSpent: { $sum: { $ifNull: ["$total_amount", 0] } },
+            totalSpent: {
+              $sum: {
+                $subtract: [
+                  { $ifNull: ["$total_amount", 0] },
+                  { $ifNull: ["$refundedAmount", 0] },
+                ],
+              },
+            },
           },
         },
       ]);
@@ -399,7 +410,7 @@ export const updateUserProfile = async (req, res) => {
     }
 
     const callerRole = (req.user.role || "").toLowerCase();
-    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    const isAdmin = hasAdminPermission(req.user, "users");
 
     if (!isAdmin && req.user.id !== userId) {
       return res.status(403).json({ message: "You are not allowed to update this user" });
@@ -529,8 +540,7 @@ export const getProfileImage = async (req, res) => {
     if (!isValidObjectId(req.params.id)) {
       return res.status(400).json({ message: "Invalid user ID" });
     }
-    const callerRole = (req.user.role || "").toLowerCase();
-    if (!["admin", "super admin"].includes(callerRole) && req.user.id !== req.params.id) {
+    if (!hasAdminPermission(req.user, "users") && req.user.id !== req.params.id) {
       return res.status(403).json({ message: "Access denied" });
     }
 

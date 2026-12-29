@@ -5,7 +5,7 @@ import User from "../Models/User.js";
 import Payment from "../Models/Payment.js";
 import { handleControllerError } from "../Utils/validation.js";
 
-const EXCLUDED_REVENUE_STATUSES = ["pending_payment", "cancelled", "expired", "refunded"];
+const EXCLUDED_REVENUE_STATUSES = ["pending_payment", "pending", "cancelled", "expired", "refunded"];
 
 function resolveDateRange(query = {}) {
   const range = String(query.range || query.period || "all").toLowerCase();
@@ -105,7 +105,7 @@ export const getDashboardSummary = async (req, res) => {
         {
           $match: {
             ...orderMatch,
-            status: { $nin: ["cancelled", "expired"] },
+            status: { $nin: EXCLUDED_REVENUE_STATUSES },
           },
         },
         {

@@ -57,6 +57,8 @@ const paymentSchema = new mongoose.Schema(
       min: 0,
     },
     refundId: String,
+    // Set while a refund is running so two refunds can never overlap
+    refundLockedAt: { type: Date, default: null },
     refunds: {
       type: [refundRecordSchema],
       default: [],

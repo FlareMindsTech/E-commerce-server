@@ -1,36 +1,36 @@
 import CartItem from "../Models/CartItem.js";
 import Product from "../Models/Product.js";
-import { isValidObjectId, handleControllerError } from "../Utils/validation.js";
+import { hasAdminPermission } from "../Utils/adminPermissions.js";
+import {
+  asNonEmptyString,
+  handleControllerError,
+  isValidObjectId,
+  resolveVariantOption,
+} from "../Utils/validation.js";
+
+// All sizes of a variant share one stock number, so count every cart line of that variant
+const quantityInOtherLines = async (userId, variant, exceptId = null) => {
+  const lines = await CartItem.find({ user: userId, variant });
+  return lines
+    .filter((line) => String(line._id) !== String(exceptId || ""))
+    .reduce((sum, line) => sum + line.quantity, 0);
+};
 
 const getCartData = async (userId) => {
   const items = await CartItem.find({ user: userId })
-    .populate("product", "name images variants status")
-    .populate("variant", "color size price sku");
+    .populate("product", "name images variants status");
 
   const enrichedItems = items.map((item) => {
     const itemObj = item.toObject();
 
-    if (itemObj.variant) {
-      const variantData = itemObj.variant;
-      itemObj.selectedColor = Array.isArray(variantData.color)
-        ? variantData.color[0]
-        : variantData.color;
-      itemObj.selectedSize = Array.isArray(variantData.size)
-        ? variantData.size[0]
-        : variantData.size;
-    } else if (itemObj.product && itemObj.product.variants) {
-      const matchingVariant = itemObj.product.variants.find(
-        (v) => v._id.toString() === item.variant.toString()
-      );
-      if (matchingVariant) {
-        itemObj.selectedColor = Array.isArray(matchingVariant.color)
-          ? matchingVariant.color[0]
-          : matchingVariant.color;
-        itemObj.selectedSize = Array.isArray(matchingVariant.size)
-          ? matchingVariant.size[0]
-          : matchingVariant.size;
-      }
-    }
+    const matchingVariant = itemObj.product?.variants?.find(
+      (v) => String(v._id) === String(item.variant)
+    );
+    // Lines saved before sizes were stored have none: leave it empty so the customer is asked, never guessed for
+    itemObj.selectedSize =
+      item.size || resolveVariantOption(matchingVariant?.size, null) || "";
+    itemObj.selectedColor =
+      item.color || matchingVariant?.color?.[0] || matchingVariant?.colorName || "";
 
     return itemObj;
   });
@@ -71,11 +71,37 @@ export const addItem = async (req, res) => {
       return res.status(404).json({ success: false, message: "Variant not found" });
     }
 
-    const price = Number(variantObj.price);
-    let cartItem = await CartItem.findOne({ user: userId, product, variant });
-    const desiredQty = cartItem ? cartItem.quantity + qty : qty;
+    const requestedSize = asNonEmptyString(req.body?.size || req.body?.selectedSize);
+    const size = resolveVariantOption(variantObj.size, requestedSize);
+    if (variantObj.size?.length > 0 && !size) {
+      return res.status(400).json({
+        success: false,
+        code: "SIZE_REQUIRED",
+        message: requestedSize
+          ? `Size "${requestedSize}" is not available for this product`
+          : "Please choose a size",
+      });
+    }
+    const requestedColor = asNonEmptyString(req.body?.color || req.body?.selectedColor);
+    const color =
+      resolveVariantOption(variantObj.color, requestedColor) ||
+      variantObj.color?.[0] ||
+      variantObj.colorName ||
+      "";
 
-    if (desiredQty > variantObj.stock) {
+    const price = Number(variantObj.price);
+    // A line saved before sizes were stored is taken over by the first size chosen for it
+    let cartItem =
+      (await CartItem.findOne({ user: userId, product, variant, size, color })) ||
+      (await CartItem.findOne({ user: userId, product, variant, size: { $in: ["", null] } }));
+    const isSizeForOldLine = Boolean(cartItem) && Boolean(size) && !cartItem.size;
+    let desiredQty = qty;
+    if (cartItem) {
+      desiredQty = isSizeForOldLine ? Math.max(cartItem.quantity, qty) : cartItem.quantity + qty;
+    }
+    const otherLines = await quantityInOtherLines(userId, variant, cartItem?._id);
+
+    if (desiredQty + otherLines > variantObj.stock) {
       return res.status(400).json({
         success: false,
         message: `Only ${variantObj.stock} item(s) available in stock`,
@@ -83,6 +109,8 @@ export const addItem = async (req, res) => {
     }
 
     if (cartItem) {
+      cartItem.size = size || "";
+      cartItem.color = color;
       cartItem.quantity = desiredQty;
       cartItem.price = price;
       cartItem.subtotal = desiredQty * price;
@@ -91,6 +119,8 @@ export const addItem = async (req, res) => {
         user: userId,
         product,
         variant,
+        size: size || "",
+        color,
         quantity: desiredQty,
         price,
         subtotal: desiredQty * price,
@@ -129,7 +159,8 @@ export const updateQuantity = async (req, res) => {
 
     const productDoc = await Product.findById(cartItem.product);
     const variantObj = productDoc?.variants?.id(cartItem.variant);
-    if (!variantObj || qty > variantObj.stock) {
+    const otherLines = await quantityInOtherLines(userId, cartItem.variant, cartItem._id);
+    if (!variantObj || qty + otherLines > variantObj.stock) {
       return res.status(400).json({
         success: false,
         message: `Only ${variantObj?.stock ?? 0} item(s) available in stock`,
@@ -188,10 +219,9 @@ export const getUserCart = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid user ID" });
     }
 
-    const callerRole = (req.user.role || "").toLowerCase();
     if (
       req.user.id.toString() !== userId &&
-      !["admin", "super admin"].includes(callerRole)
+      !hasAdminPermission(req.user, "users", "billing")
     ) {
       return res.status(403).json({ success: false, message: "Forbidden" });
     }

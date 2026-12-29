@@ -16,6 +16,9 @@ const cartItemSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId, 
       required: true 
     },
+    // What the customer picked; one variant can hold several sizes
+    size: { type: String, trim: true, default: "" },
+    color: { type: String, trim: true, default: "" },
     quantity: {
       type: Number,
       required: true,
@@ -40,6 +43,9 @@ cartItemSchema.pre("save", function (next) {
   next();
 });
 
-cartItemSchema.index({ user: 1, product: 1, variant: 1 }, { unique: true });
+cartItemSchema.index(
+  { user: 1, product: 1, variant: 1, size: 1, color: 1 },
+  { unique: true }
+);
 
 export default mongoose.model("CartItem", cartItemSchema);

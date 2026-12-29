@@ -7,6 +7,8 @@ import { confirmOrderPayment, refundOrderPayment } from "./Order.js";
 import { restoreOrderItemsInventory, releaseReservedCouponsForOrder } from "../Utils/reservationExpiry.js";
 import { enqueueEmail } from "../Utils/sendEmail.js";
 import { logger } from "../Utils/logger.js";
+import { notifyAdmins } from "../Utils/notifyAdmins.js";
+import { claimRefundLock, releaseRefundLock } from "../Utils/refundLock.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -15,6 +17,129 @@ import {
 } from "../Utils/validation.js";
 
 const ALLOWED_METHODS = ["UPI", "Card", "Wallet", "NetBanking", "Cash"];
+
+// Refund a payment that no live order is using (order deleted, or the order was already paid by another attempt)
+const refundUnusedPayment = async (paymentId, { amount = null, changedBy = null, reason }) => {
+  const payment = await claimRefundLock(paymentId);
+  if (!payment) {
+    return { success: false, statusCode: 409, message: "A refund for this payment is already in progress" };
+  }
+  try {
+    if (!["paid", "partially_refunded"].includes(payment.status)) {
+      return { success: payment.status === "refunded", statusCode: 400, message: `Payment is ${payment.status}`, payment };
+    }
+    const remaining = Number(
+      Math.max(0, payment.amount - (payment.refundedAmount || 0)).toFixed(2)
+    );
+    const refundAmount = amount === null ? remaining : Math.min(amount, remaining);
+    const refund = await razorpayInstance.payments.refund(payment.razorpayPaymentId, {
+      amount: Math.round(refundAmount * 100),
+    });
+    const total = Number(((payment.refundedAmount || 0) + refundAmount).toFixed(2));
+    const updated = await Payment.findByIdAndUpdate(
+      payment._id,
+      {
+        $set: {
+          refundedAmount: total,
+          status: total >= payment.amount - 0.005 ? "refunded" : "partially_refunded",
+          ...(refund?.id ? { refundId: refund.id } : {}),
+        },
+        $push: {
+          refunds: {
+            refundId: refund?.id || null,
+            amount: refundAmount,
+            reason,
+            createdBy: changedBy,
+            createdAt: new Date(),
+          },
+        },
+      },
+      { new: true }
+    );
+    return { success: true, refund, payment: updated };
+  } catch (error) {
+    const message = error?.error?.description || error?.message || "Refund failed";
+    logger.error("Refund of unused payment failed", { paymentId: String(paymentId), error: message });
+    return { success: false, statusCode: 502, message };
+  } finally {
+    await releaseRefundLock(payment._id).catch(() => {});
+  }
+};
+
+/**
+ * Money has been captured: confirm the order it belongs to, or give the money back when the
+ * order can no longer be fulfilled. Safe to call again for the same payment.
+ * outcome: "confirmed" | "refunded" | "refund_pending" | "refund_failed" | "error"
+ */
+const settleCapturedPayment = async (payment, { changedBy = null } = {}) => {
+  const orderId = payment.order?._id || payment.order || null;
+  const order = orderId ? await Order.findById(orderId).populate("payment") : null;
+  const linked = order?.payment || null;
+  const isLinked = Boolean(linked) && String(linked._id || linked) === String(payment._id);
+
+  let refundResult;
+  let why;
+  if (!order) {
+    why = "the order no longer exists";
+    refundResult = await refundUnusedPayment(payment._id, { changedBy, reason: `Refunded: ${why}` });
+  } else if (linked && !isLinked && ["paid", "partially_refunded", "refunded"].includes(linked.status)) {
+    why = "the order was already paid by another attempt";
+    refundResult = await refundUnusedPayment(payment._id, { changedBy, reason: `Refunded: ${why}` });
+  } else {
+    if (!isLinked) {
+      // An earlier attempt was the one that succeeded: later refunds must act on this payment
+      await Order.updateOne({ _id: order._id }, { $set: { payment: payment._id } });
+    }
+    const confirmation = await confirmOrderPayment(order._id, { changedBy });
+    if (confirmation.success) return { outcome: "confirmed" };
+
+    const latest = await Order.findById(order._id);
+    if (!["expired", "cancelled"].includes(latest?.status)) {
+      return { outcome: "error", statusCode: confirmation.statusCode, message: confirmation.message };
+    }
+    why = `the order was already ${latest.status}`;
+    refundResult = await refundOrderPayment(order._id, null, {
+      changedBy,
+      reason: `Refunded: payment arrived when ${why}`,
+    });
+  }
+
+  if (!refundResult.success && refundResult.statusCode === 409) {
+    return { outcome: "refund_pending" };
+  }
+
+  const ref = orderId ? `order ${orderId}` : "a deleted order";
+  const alert = refundResult.success
+    ? {
+        subject: "Late payment refunded",
+        text: `Rs. ${payment.amount} was paid for ${ref}, but ${why}. The refund has been started. Razorpay payment: ${payment.razorpayPaymentId}.`,
+      }
+    : {
+        subject: "ACTION NEEDED: payment taken without an order",
+        text: `Rs. ${payment.amount} was paid for ${ref}, but ${why}, and the automatic refund failed (${refundResult.message}). Refund it in Razorpay. Payment: ${payment.razorpayPaymentId}.`,
+      };
+  logger[refundResult.success ? "warn" : "error"]("captured_payment_not_fulfillable", {
+    orderId: String(orderId || ""),
+    paymentId: String(payment._id),
+    refunded: refundResult.success,
+  });
+  notifyAdmins({ ...alert, meta: { orderId: String(orderId || "") } });
+  return { outcome: refundResult.success ? "refunded" : "refund_failed" };
+};
+
+const sendUnfulfilledPayment = (res, settled) => {
+  if (settled.outcome === "error") {
+    return res.status(settled.statusCode || 500).json({ message: settled.message });
+  }
+  return res.status(409).json({
+    success: false,
+    code: settled.outcome === "refund_failed" ? "PAYMENT_REFUND_REQUIRED" : "PAYMENT_REFUNDED",
+    message:
+      settled.outcome === "refund_failed"
+        ? "We received your payment, but this order had already closed. Our team has been told and will refund you."
+        : "We received your payment, but this order had already closed. A full refund has been started.",
+  });
+};
 
 // Create Razorpay Payment (linked to Order, owner or admin only)
 export const createPayment = async (req, res) => {
@@ -178,6 +303,15 @@ export const verifyRazorpayPayment = async (req, res) => {
 
     // Idempotent check: if already paid, return success without re-confirming or re-emailing
     if (["paid", "partially_refunded", "refunded"].includes(existingPayment.status)) {
+      const orderStatus = existingPayment.order?.status;
+      if (existingPayment.status === "refunded") {
+        return sendUnfulfilledPayment(res, { outcome: "refunded" });
+      }
+      // Paid earlier but never settled (for example the server stopped in between): finish the job now
+      if (["pending_payment", "pending", "expired", "cancelled"].includes(orderStatus)) {
+        const settled = await settleCapturedPayment(existingPayment, { changedBy: req.user._id });
+        if (settled.outcome !== "confirmed") return sendUnfulfilledPayment(res, settled);
+      }
       return res.json({
         message: "Payment already verified and order confirmed",
         payment: existingPayment,
@@ -273,16 +407,8 @@ export const verifyRazorpayPayment = async (req, res) => {
       });
     }
 
-    if (payment.order) {
-      const confirmationResult = await confirmOrderPayment(payment.order._id, {
-        changedBy: req.user._id,
-      });
-      if (!confirmationResult.success) {
-        return res
-          .status(confirmationResult.statusCode || 500)
-          .json({ message: confirmationResult.message });
-      }
-    }
+    const settled = await settleCapturedPayment(payment, { changedBy: req.user._id });
+    if (settled.outcome !== "confirmed") return sendUnfulfilledPayment(res, settled);
 
     res.json({ message: "Payment verified and order confirmed", payment });
   } catch (error) {
@@ -348,26 +474,15 @@ export const refundPayment = async (req, res) => {
       });
     }
 
-    const refund = await razorpayInstance.payments.refund(paymentId, {
-      amount: Math.round(requestedAmount * 100),
-    });
-
-    const newRefundedTotal = Number(
-      ((payment.refundedAmount || 0) + requestedAmount).toFixed(2)
-    );
-    const isFullRefund = newRefundedTotal >= payment.amount - 0.005;
-    payment.refundedAmount = newRefundedTotal;
-    payment.refundId = refund?.id || payment.refundId;
-    payment.status = isFullRefund ? "refunded" : "partially_refunded";
-    payment.refunds.push({
-      refundId: refund?.id || null,
+    const result = await refundUnusedPayment(payment._id, {
       amount: requestedAmount,
+      changedBy: req.user._id,
       reason: asNonEmptyString(req.body?.reason) || "Admin payment refund",
-      createdBy: req.user._id,
     });
-    await payment.save();
-
-    res.json({ message: "Refund processed and email sent", refund, payment });
+    if (!result.success) {
+      return res.status(result.statusCode || 500).json({ message: result.message });
+    }
+    res.json({ message: "Refund processed", refund: result.refund, payment: result.payment });
   } catch (error) {
     return handleControllerError(res, error, "Refund Payment Error");
   }
@@ -512,22 +627,29 @@ export const razorpayWebhook = async (req, res) => {
         throw new Error("Webhook captured currency mismatch");
       }
 
+      // A late "captured" event must not turn a refunded payment back into a paid one
       const updated = await Payment.findOneAndUpdate(
-        { _id: payment._id, processedWebhookEvents: { $ne: eventKey } },
+        { _id: payment._id, status: { $nin: ["partially_refunded", "refunded"] } },
         {
           $set: {
             status: "paid",
-            capturedAt: new Date(),
+            capturedAt: payment.capturedAt || new Date(),
             razorpayPaymentId: entity.id,
           },
-          $addToSet: { processedWebhookEvents: eventKey },
         },
         { new: true }
       );
 
-      if (updated && payment.order && !["confirmed", "processing", "shipped", "delivered"].includes(payment.order.status)) {
-        await confirmOrderPayment(payment.order._id);
+      if (updated) {
+        const settled = await settleCapturedPayment(updated);
+        if (!["confirmed", "refunded"].includes(settled.outcome)) {
+          // Answer with an error so Razorpay sends the event again
+          throw new Error(`Captured payment not settled: ${settled.message || settled.outcome}`);
+        }
       }
+      await Payment.findByIdAndUpdate(payment._id, {
+        $addToSet: { processedWebhookEvents: eventKey },
+      });
     } else if (event === "payment.failed") {
       await Payment.findOneAndUpdate(
         {
@@ -610,17 +732,23 @@ export const razorpayWebhook = async (req, res) => {
         ? webhookRefundRupees
         : Math.max(0, Number((webhookRefundRupees - (payment.refundedAmount || 0)).toFixed(2)));
 
+      if (payment.order && deltaAmount > 0) {
+        const refundResult = await refundOrderPayment(payment.order._id, deltaAmount, {
+          skipGateway: true,
+          refundId: refundEntity?.id || null,
+          paymentId: payment._id,
+          reason: `Webhook ${event}`,
+        });
+        // 409: our own refund call is still saving. 5xx: temporary. Both are worth a retry from Razorpay.
+        if (!refundResult.success && (refundResult.statusCode === 409 || refundResult.statusCode >= 500)) {
+          throw new Error(`Refund event not recorded: ${refundResult.message}`);
+        }
+      }
+
       await Payment.findOneAndUpdate(
         { _id: payment._id, processedWebhookEvents: { $ne: eventKey } },
         { $addToSet: { processedWebhookEvents: eventKey } }
       );
-
-      if (payment.order && deltaAmount > 0) {
-        await refundOrderPayment(payment.order._id, deltaAmount, {
-          skipGateway: true,
-          reason: `Webhook ${event}`,
-        });
-      }
     } else {
       // Safe handling of unknown webhook events
       await Payment.findOneAndUpdate(

@@ -5,6 +5,7 @@ import {
   parsePagination,
   handleControllerError,
 } from "../Utils/validation.js";
+import { hasAdminPermission } from "../Utils/adminPermissions.js";
 
 export const createNotification = async (req, res) => {
   try {
@@ -37,8 +38,7 @@ export const getUserNotifications = async (req, res) => {
       return res.status(400).json({ message: "Invalid user ID" });
     }
 
-    const callerRole = (req.user.role || "").toLowerCase();
-    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    const isAdmin = hasAdminPermission(req.user, "billing", "dashboard");
     if (!isAdmin && req.user.id.toString() !== userId) {
       return res.status(403).json({ message: "Access denied" });
     }
@@ -68,8 +68,7 @@ export const markAsRead = async (req, res) => {
     const existing = await Notification.findById(req.params.id);
     if (!existing) return res.status(404).json({ message: "Notification not found" });
 
-    const callerRole = (req.user.role || "").toLowerCase();
-    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    const isAdmin = hasAdminPermission(req.user, "billing", "dashboard");
     if (!isAdmin && existing.user_id.toString() !== req.user.id.toString()) {
       return res.status(403).json({ message: "Access denied" });
     }
@@ -92,8 +91,7 @@ export const deleteNotification = async (req, res) => {
     const existing = await Notification.findById(req.params.id);
     if (!existing) return res.status(404).json({ message: "Notification not found" });
 
-    const callerRole = (req.user.role || "").toLowerCase();
-    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    const isAdmin = hasAdminPermission(req.user, "billing", "dashboard");
     if (!isAdmin && existing.user_id.toString() !== req.user.id.toString()) {
       return res.status(403).json({ message: "Access denied" });
     }

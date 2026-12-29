@@ -33,6 +33,13 @@ const loadActiveAccount = async (decoded) => {
   }
 
   if (!account) return null;
+  // Token times are whole seconds, so compare in seconds
+  if (
+    account.passwordChangedAt &&
+    decoded.iat < Math.floor(new Date(account.passwordChangedAt).getTime() / 1000)
+  ) {
+    return null;
+  }
   if (
     account.isActive === false ||
     (account.status && account.status.toLowerCase() === "inactive")
@@ -52,7 +59,7 @@ export const Auth = async (req, res, next) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     const result = await loadActiveAccount(decoded);
     if (!result) {
-      return res.status(401).json({ message: "Account no longer exists" });
+      return res.status(401).json({ message: "Please sign in again" });
     }
     if (result.inactive) {
       return res.status(403).json({ message: "Account is inactive" });

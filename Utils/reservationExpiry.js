@@ -6,6 +6,7 @@ import Offer from "../Models/Offer.js";
 import CouponUsage from "../Models/CouponUsage.js";
 import InventoryTransaction from "../Models/InventoryTransaction.js";
 import { enqueueOrderInvoice } from "./invoiceQueue.js";
+import { enqueueShiprocketOrderSync } from "../Services/shipping/ShiprocketService.js";
 import { logger } from "./logger.js";
 
 /**
@@ -301,6 +302,7 @@ const reconcileOrderWithPaidPayment = async (
   await consumeReservedCouponsForOrder(reconciled._id, now);
   if (targetStatus === "confirmed") {
     enqueueOrderInvoice(reconciled._id);
+    enqueueShiprocketOrderSync(reconciled._id);
   }
   return "reconciled_paid";
 };

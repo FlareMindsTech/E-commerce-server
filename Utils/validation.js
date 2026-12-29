@@ -16,6 +16,20 @@ export const asOptionalString = (val) => {
   return val.trim();
 };
 
+/**
+ * Pick a variant option (size or colour) from the ones it offers.
+ * Asked for: the matching option, or null when it is not offered.
+ * Not asked for: the only option there is, or null because nobody may guess for the customer.
+ */
+export const resolveVariantOption = (options, requested) => {
+  const list = (Array.isArray(options) ? options : [options]).filter(Boolean);
+  if (requested) {
+    const wanted = String(requested).trim().toLowerCase();
+    return list.find((o) => String(o).toLowerCase() === wanted) || null;
+  }
+  return list.length === 1 ? list[0] : null;
+};
+
 export const escapeRegex = (str) =>
   String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 

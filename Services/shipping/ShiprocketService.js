@@ -678,7 +678,10 @@ export const createShipmentForPaidOrder = async (
   ).padStart(2, "0")}:${String(createdDate.getMinutes()).padStart(2, "0")}`;
 
   const orderItemsPayload = (order.orderItems || []).map((it) => ({
-    name: String(it.productName || it.product?.name || "Apparel Item").slice(0, 180),
+    name: [String(it.productName || it.product?.name || "Apparel Item").slice(0, 140), it.size && `Size ${it.size}`, it.color]
+      .filter(Boolean)
+      .join(" / ")
+      .slice(0, 180),
     sku: String(it.sku || it._id),
     units: Number(it.quantity || 1),
     selling_price: Number(it.price || 0),

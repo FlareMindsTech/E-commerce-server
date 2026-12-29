@@ -43,7 +43,7 @@ jobs:
              git fetch origin main &&
              git reset --hard origin/main &&
              npm ci --omit=dev &&
-             pkill -f "node /var/www/ecommerce-server/index.js" || true &&
+             { pkill -f "node /var/www/ecommerce-server/index.js" || true; } &&
              set -a && . ./.env && set +a &&
              if pm2 describe ecommerce-server >/dev/null 2>&1; then
                pm2 restart ecommerce-server --update-env

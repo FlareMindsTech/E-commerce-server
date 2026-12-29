@@ -43,7 +43,10 @@ export const getWishlist = async (req, res) => {
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit);
-    res.status(200).json(wishlist);
+    // Deleted products can no longer be opened or bought
+    res
+      .status(200)
+      .json(wishlist.filter((item) => item.product && item.product.isActive !== false));
   } catch (error) {
     return handleControllerError(res, error, "Get Wishlist Error");
   }

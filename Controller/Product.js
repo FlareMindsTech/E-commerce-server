@@ -512,7 +512,8 @@ export const getProductById = async (req, res) => {
 
     const callerRole = (req.user?.role || "").toLowerCase();
     const isAdmin = callerRole === "admin" || callerRole === "super admin";
-    if (!isAdmin && product.status !== "Available") {
+    // Out-of-stock items stay viewable from orders, wishlists and shared links; the page shows them as sold out
+    if (!isAdmin && product.status === "Discontinued") {
       return res.status(403).json({ success: false, message: "Product is not available" });
     }
 
@@ -646,7 +647,16 @@ export const updateProduct = async (req, res) => {
       if (variantResult.error) {
         return res.status(400).json({ success: false, message: variantResult.error });
       }
-      product.variants = variantResult.variants;
+      // The form was filled with the stock at that time. If it says which number that was, apply only the
+      // admin's change, so items sold while the form was open are not put back.
+      product.variants = variantResult.variants.map((next, i) => {
+        const shownStock = Number(variants[i]?.originalStock);
+        const current = next._id ? product.variants.id(next._id) : null;
+        if (!current || variants[i]?.originalStock === undefined || !Number.isInteger(shownStock)) {
+          return next;
+        }
+        return { ...next, stock: Math.max(0, current.stock + (next.stock - shownStock)) };
+      });
       product.status = computeStatusFromVariants(product.variants, product.status);
     }
 

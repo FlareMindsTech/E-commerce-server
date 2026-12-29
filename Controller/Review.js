@@ -7,6 +7,7 @@ import {
   parsePagination,
   handleControllerError,
 } from "../Utils/validation.js";
+import { hasAdminPermission } from "../Utils/adminPermissions.js";
 
 // Create Review (Authenticated verified-purchase customer only; 1 review per product per user)
 export const createReview = async (req, res) => {
@@ -191,8 +192,7 @@ export const deleteReview = async (req, res) => {
       return res.status(404).json({ message: "Review not found" });
     }
 
-    const callerRole = (req.user.role || "").toLowerCase();
-    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    const isAdmin = hasAdminPermission(req.user, "products", "billing");
     if (!isAdmin && review.user.toString() !== req.user.id.toString()) {
       return res.status(403).json({ message: "Access denied" });
     }

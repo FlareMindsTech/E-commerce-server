@@ -6,6 +6,7 @@ import {
   parsePagination,
   handleControllerError,
 } from "../Utils/validation.js";
+import { hasAdminPermission } from "../Utils/adminPermissions.js";
 
 const validateAddressType = (rawValue, { allowOmitted = true } = {}) => {
   if (rawValue === undefined || rawValue === null) {
@@ -46,8 +47,7 @@ export const createAddress = async (req, res) => {
       addressType,
     } = req.body || {};
 
-    const callerRole = (req.user.role || "").toLowerCase();
-    const isAdmin = callerRole === "admin" || callerRole === "super admin";
+    const isAdmin = hasAdminPermission(req.user, "users", "billing");
 
     const targetUserId =
       isAdmin && isValidObjectId(String(user_id || ""))
@@ -151,8 +151,7 @@ export const getUserAddresses = async (req, res) => {
       return res.status(400).json({ message: "Invalid user ID" });
     }
 
-    const callerRole = (req.user.role || "").toLowerCase();
-    if (!["admin", "super admin"].includes(callerRole) && req.user.id.toString() !== userId) {
+    if (!hasAdminPermission(req.user, "users", "billing") && req.user.id.toString() !== userId) {
       return res.status(403).json({ message: "Access denied" });
     }
 
@@ -205,9 +204,8 @@ export const updateAddress = async (req, res) => {
 
     if (!address) return res.status(404).json({ message: "Address not found" });
 
-    const callerRole = (req.user.role || "").toLowerCase();
     if (
-      !["admin", "super admin"].includes(callerRole) &&
+      !hasAdminPermission(req.user, "users", "billing") &&
       req.user.id.toString() !== address.user_id.toString()
     ) {
       return res.status(403).json({ message: "Access denied" });
@@ -258,9 +256,8 @@ export const deleteAddress = async (req, res) => {
     const address = await Address.findById(req.params.id);
     if (!address) return res.status(404).json({ message: "Address not found" });
 
-    const callerRole = (req.user.role || "").toLowerCase();
     if (
-      !["admin", "super admin"].includes(callerRole) &&
+      !hasAdminPermission(req.user, "users", "billing") &&
       req.user.id.toString() !== address.user_id.toString()
     ) {
       return res.status(403).json({ message: "Access denied" });
