@@ -2,8 +2,16 @@ import crypto from "crypto";
 import Order from "../../Models/Order.js";
 import ShippingQuote from "../../Models/ShippingQuote.js";
 import WebhookEvent from "../../Models/WebhookEvent.js";
-import { getActivePricingSettings, calculateShipping, roundCurrency } from "../../Utils/pricingConfig.js";
+import {
+  calculateShipping,
+  evaluateFreeShipping,
+  getActivePricingSettings,
+  isDynamicShippingActive,
+  isFallbackShippingActive,
+  roundCurrency,
+} from "../../Utils/pricingConfig.js";
 import { logger } from "../../Utils/logger.js";
+import { notifyOrderEvent, notifyShippingEvent } from "../notifications/notificationService.js";
 import {
   getShiprocketToken,
   hasShiprocketCredentials,
@@ -27,6 +35,34 @@ import {
   filterAndSelectCourier,
 } from "./shippingUtils.js";
 
+export const SHIPPING_NOT_CALCULATED_MESSAGE =
+  "Shipping could not be calculated for this address. Please try again.";
+
+// The provider could not be asked. An order that ships free does not need its price,
+// so it goes ahead without a courier; an admin picks one later.
+const buildFreeWithoutQuoteResult = ({ totalWeightKg, destinationPincode }) => ({
+  quoteId: null,
+  provider: "shiprocket",
+  source: "FREE",
+  serviceable: true,
+  shippingAmount: 0,
+  baseRate: 0,
+  markup: 0,
+  freeShippingApplied: true,
+  courier: {
+    id: null,
+    name: "Standard Shipping",
+    estimatedDeliveryDays: null,
+    zone: null,
+    rating: null,
+    recommended: false,
+  },
+  chargeWeightKg: totalWeightKg,
+  destinationPincode,
+  fetchedAt: new Date(),
+  expiresAt: null,
+});
+
 const buildFallbackResult = ({
   settings,
   totalWeightKg = 0.5,
@@ -37,11 +73,12 @@ const buildFallbackResult = ({
   return {
     quoteId: null,
     provider: "fallback",
+    source: "FALLBACK",
     serviceable: true,
     shippingAmount: fee,
     baseRate: fee,
     markup: 0,
-    freeShippingApplied: fee === 0,
+    freeShippingApplied: false,
     courier: {
       id: null,
       name: "Standard Shipping",
@@ -63,6 +100,7 @@ export const calculateDynamicShipping = async ({
   addressId = null,
   destinationPincode,
   cartLines = [],
+  subtotal,
   discountedSubtotal = 0,
   settings = null,
   requestId = null,
@@ -70,25 +108,26 @@ export const calculateDynamicShipping = async ({
   cod = 0,
 }) => {
   const activeSettings = settings || (await getActivePricingSettings());
-  const isDynamicActive =
-    activeSettings.shippingEnabled === true &&
-    String(activeSettings.shippingProvider || "shiprocket").toLowerCase() === "shiprocket";
+  const isDynamicActive = isDynamicShippingActive(activeSettings);
+  const freeShipping = evaluateFreeShipping({ subtotal, discountedSubtotal, settings: activeSettings });
 
   const metrics = computeCartShippingMetrics(cartLines, activeSettings);
 
   if (!isDynamicActive) {
     const fixedFee = calculateShipping({
+      subtotal,
       discountedSubtotal,
       settings: activeSettings,
     });
     return {
       quoteId: null,
       provider: "fixed",
+      source: freeShipping.unlocked ? "FREE" : "FIXED",
       serviceable: true,
       shippingAmount: fixedFee,
       baseRate: fixedFee,
       markup: 0,
-      freeShippingApplied: fixedFee === 0,
+      freeShippingApplied: freeShipping.unlocked,
       courier: {
         id: null,
         name: "Standard Shipping",
@@ -189,6 +228,7 @@ export const calculateDynamicShipping = async ({
 
     const pricing = applyShippingMarkupAndFreeRule({
       baseRate: selectedCourier.rate,
+      subtotal,
       discountedSubtotal,
       settings: activeSettings,
     });
@@ -238,6 +278,7 @@ export const calculateDynamicShipping = async ({
     return {
       quoteId,
       provider: "shiprocket",
+      source: pricing.freeShippingApplied ? "FREE" : "DYNAMIC",
       serviceable: true,
       shippingAmount: pricing.finalShippingAmount,
       baseRate: pricing.baseRate,
@@ -275,7 +316,18 @@ export const calculateDynamicShipping = async ({
       err?.code !== SHIPPING_ERROR_CODES.INVALID_PINCODE &&
       err?.code !== SHIPPING_ERROR_CODES.WEIGHT_REQUIRED;
 
-    if (isOutageOrUnconfigured && activeSettings.fallbackShippingEnabled === true) {
+    if (isOutageOrUnconfigured && freeShipping.unlocked) {
+      return {
+        ...buildFreeWithoutQuoteResult({
+          totalWeightKg: metrics.totalWeightKg,
+          destinationPincode: cleanDestPin,
+        }),
+        dimensions: metrics.dimensions,
+        cartFingerprint,
+      };
+    }
+
+    if (isOutageOrUnconfigured && isFallbackShippingActive(activeSettings)) {
       return {
         ...buildFallbackResult({
           settings: activeSettings,
@@ -288,11 +340,11 @@ export const calculateDynamicShipping = async ({
       };
     }
 
-    if (err instanceof ShippingError) throw err;
+    if (err instanceof ShippingError && !isOutageOrUnconfigured) throw err;
     throw new ShippingError(
-      503,
-      "Shipping service is temporarily unavailable. Please try again.",
-      SHIPPING_ERROR_CODES.PROVIDER_UNAVAILABLE
+      err instanceof ShippingError ? err.statusCode : 503,
+      SHIPPING_NOT_CALCULATED_MESSAGE,
+      err instanceof ShippingError ? err.code : SHIPPING_ERROR_CODES.PROVIDER_UNAVAILABLE
     );
   }
 };
@@ -822,6 +874,13 @@ export const createShipmentForPaidOrder = async (
       errorCode: err?.code || SHIPPING_ERROR_CODES.PROVIDER_UNAVAILABLE,
       error: err?.message,
     });
+    await notifyShippingEvent({
+      action: "failed",
+      orderId: order._id,
+      pincode: order.shippingDestinationPincode || "",
+      reason: err?.message || "Shiprocket shipment sync failed",
+      eventIdSuffix: `sync-${Date.now()}`,
+    });
     throw err;
   }
 };
@@ -976,6 +1035,21 @@ export const handleShiprocketWebhookEvent = async ({ headers = {}, body = {}, re
     orderId: String(order._id),
     shipmentStatus: updateFields.shipmentStatus || order.shipmentStatus,
   });
+
+  const nextShip = updateFields.shipmentStatus;
+  if (nextShip && ["shipped", "out-for-delivery", "delivered", "cancelled"].includes(nextShip)) {
+    await notifyOrderEvent({
+      action: nextShip,
+      order: { ...order.toObject(), ...updateFields },
+      amount: order.total_amount,
+    });
+  } else if (nextShip === "packed" && updateFields.orderStatus === "processing") {
+    await notifyOrderEvent({
+      action: "processing",
+      order: { ...order.toObject(), ...updateFields },
+      amount: order.total_amount,
+    });
+  }
 
   return { received: true, orderId: String(order._id) };
 };

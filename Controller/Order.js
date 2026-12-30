@@ -4,10 +4,10 @@ import Payment from "../Models/Payment.js";
 import Offer from "../Models/Offer.js";
 import Address from "../Models/Address.js";
 import Product from "../Models/Product.js";
-import TaxRule from "../Models/TaxRule.js";
 import User from "../Models/User.js";
 import CouponUsage from "../Models/CouponUsage.js";
 import razorpayInstance, { isRazorpayConfigured } from "../Utils/razorpay.js";
+import { snapshotDispatch } from "../Utils/dispatch.js";
 import { enqueueEmail } from "../Utils/sendEmail.js";
 import { enqueueOrderInvoice } from "../Utils/invoiceQueue.js";
 import { withTransaction } from "../Utils/withTransaction.js";
@@ -15,11 +15,13 @@ import {
   allocateCouponDiscountAcrossLines,
   calculateCouponDiscount,
   calculateEligibleSubtotal,
-  calculateOrderCharges,
+  evaluateFreeShipping,
   getActivePricingSettings,
   getPricingConfig,
+  isDynamicShippingActive,
   roundCurrency,
 } from "../Utils/pricingConfig.js";
+import { calculateCartCharges } from "../Utils/cartPricing.js";
 import {
   recordInventoryTransaction,
   restoreOrderItemsInventory,
@@ -28,6 +30,12 @@ import {
 } from "../Utils/reservationExpiry.js";
 import { logger } from "../Utils/logger.js";
 import { notifyAdmins } from "../Utils/notifyAdmins.js";
+import {
+  checkAndNotifyStockTransition,
+  notifyOrderEvent,
+  notifyPaymentEvent,
+  notifyShippingEvent,
+} from "../Services/notifications/notificationService.js";
 import { claimRefundLock, releaseRefundLock } from "../Utils/refundLock.js";
 import {
   calculateDynamicShipping,
@@ -232,6 +240,7 @@ const reserveVariantStock = async ({
     productImage: firstImage,
     taxRuleId: prod.taxRuleId ? String(prod.taxRuleId) : null,
     shipping: prod.shipping || {},
+    dispatch: snapshotDispatch(updated.dispatch),
     variantId: variantObj._id,
     sku: variantObj.sku,
     unitPrice: Number(variantObj.price),
@@ -391,6 +400,7 @@ const reserveCouponUsage = async ({
  * Customer sends ONLY: { items: [{ productId, variantId, quantity, color?, size?, couponCode? }], addressId, couponCode?, notes? }
  */
 export const checkoutOrder = async (req, res) => {
+  let addressDoc = null; // also read when a failure is reported below
   try {
     const body = req.body || {};
     const rawItems = body.items;
@@ -506,7 +516,7 @@ export const checkoutOrder = async (req, res) => {
     }
 
     // Verify address ownership
-    const addressDoc = await Address.findOne({ _id: rawAddressId, user_id: ownerId });
+    addressDoc = await Address.findOne({ _id: rawAddressId, user_id: ownerId });
     if (!addressDoc) {
       return res.status(403).json({
         success: false,
@@ -748,25 +758,8 @@ export const checkoutOrder = async (req, res) => {
           totalDiscount = roundCurrency(Math.min(totalDiscount, subtotal));
           const discountedSubtotal = roundCurrency(Math.max(0, subtotal - totalDiscount));
 
-          // Load product-level tax rules referenced by checkout items in one batch query
-          const productTaxRuleIds = Array.from(
-            new Set(reservedLines.map((l) => l.taxRuleId).filter(Boolean))
-          );
-          const taxRulesList =
-            productTaxRuleIds.length > 0
-              ? await TaxRule.find({ _id: { $in: productTaxRuleIds } }).lean()
-              : [];
-          const taxRulesByMap = new Map(
-            (taxRulesList || []).map((rule) => [String(rule._id), rule])
-          );
-
           // Validate optional shipping quote if provided, then always recalculate authoritative shipping server-side
-          const isDynamicShippingActive =
-            activePricingSettings.shippingEnabled === true &&
-            String(activePricingSettings.shippingProvider || "shiprocket").toLowerCase() ===
-              "shiprocket";
-
-          if (shippingQuoteIdInput && isDynamicShippingActive) {
+          if (shippingQuoteIdInput && isDynamicShippingActive(activePricingSettings)) {
             const metricsForQuoteCheck = computeCartShippingMetrics(
               reservedLines,
               activePricingSettings
@@ -788,26 +781,21 @@ export const checkoutOrder = async (req, res) => {
             addressId: addressDoc._id,
             destinationPincode: addressDoc.pincode,
             cartLines: reservedLines,
+            subtotal,
             discountedSubtotal,
             settings: activePricingSettings,
             requestId: req.requestId,
             saveQuote: false,
           });
 
-          const charges = calculateOrderCharges(
-            {
-              lines: reservedLines.map((l) => ({
-                ...l,
-                productTaxRuleId: l.taxRuleId || null,
-                taxRule: l.taxRuleId ? taxRulesByMap.get(String(l.taxRuleId)) || null : null,
-              })),
-              discountedSubtotal,
-              dynamicShippingAmount: dynamicShipping.shippingAmount,
-              taxRulesById: taxRulesByMap,
-              now,
-            },
-            activePricingSettings
-          );
+          const charges = await calculateCartCharges({
+            lines: reservedLines,
+            subtotal,
+            discountedSubtotal,
+            shippingAmount: dynamicShipping.shippingAmount,
+            settings: activePricingSettings,
+            now,
+          });
 
           // Create OrderItem snapshots linked directly to createdOrderId
           const orderItemDocs = reservedLines.map((l, idx) => {
@@ -823,6 +811,7 @@ export const checkoutOrder = async (req, res) => {
               price: l.unitPrice,
               color: l.color,
               size: l.size,
+              dispatch: l.dispatch,
               appliedCoupon: l.requestedCouponCode || resolvedCouponCode || null,
               discount: lineTax.lineDiscount ?? l.itemDiscount ?? 0,
               taxRuleIdSnapshot: lineTax.taxRuleIdSnapshot || null,
@@ -850,6 +839,20 @@ export const checkoutOrder = async (req, res) => {
           orderShell.couponCode = resolvedCouponCode;
 
           // Authoritative shipping snapshot preserved on Order
+          const freeShipping = evaluateFreeShipping({
+            subtotal,
+            discountedSubtotal,
+            settings: activePricingSettings,
+          });
+          orderShell.shipping = {
+            amount: charges.shipping_amount,
+            source: dynamicShipping.source,
+            freeShippingApplied: freeShipping.unlocked,
+            threshold: freeShipping.enabled ? freeShipping.threshold : null,
+            calculationBasis: freeShipping.enabled ? freeShipping.calculationBasis : null,
+            eligibleSubtotal: freeShipping.eligibleSubtotal,
+            fallbackReason: dynamicShipping.fallbackReason || null,
+          };
           orderShell.shippingProvider = dynamicShipping.provider || "fixed";
           orderShell.shippingQuoteId = shippingQuoteIdInput || dynamicShipping.quoteId || null;
           orderShell.shippingCourierId = dynamicShipping.courier?.id ?? null;
@@ -880,6 +883,20 @@ export const checkoutOrder = async (req, res) => {
           return {
             orderId: orderShell._id,
             taxSummary: charges.taxSummary,
+            shippingMeta: {
+              source: orderShell.shipping?.source || null,
+              amount: Number(charges.shipping_amount || 0),
+              freeShippingApplied: Boolean(orderShell.shipping?.freeShippingApplied),
+              pincode: addressDoc.pincode || null,
+              courierName: orderShell.shippingCourierName || null,
+            },
+            stockTransitions: reservedLines.map((l) => ({
+              productId: l.productId,
+              productName: l.productName,
+              sku: l.sku,
+              beforeStock: l.beforeStock,
+              afterStock: l.afterStock,
+            })),
           };
         } catch (err) {
           await rollbackNonTransactional();
@@ -899,6 +916,38 @@ export const checkoutOrder = async (req, res) => {
 
     const [enriched] = enrichOrderUsers([fullOrder]);
 
+    const customerName = enriched?.customerName || "";
+    await notifyOrderEvent({
+      action: "created",
+      order: fullOrder,
+      amount: fullOrder?.total_amount,
+      customerName,
+    });
+
+    if (createdOrder.shippingMeta?.source === "FALLBACK") {
+      await notifyShippingEvent({
+        action: "fallback_used",
+        orderId: fullOrder._id,
+        amount: createdOrder.shippingMeta.amount,
+        pincode: createdOrder.shippingMeta.pincode,
+      });
+    } else if (createdOrder.shippingMeta?.freeShippingApplied) {
+      await notifyShippingEvent({
+        action: "free_applied",
+        orderId: fullOrder._id,
+        pincode: createdOrder.shippingMeta.pincode,
+      });
+    }
+
+    for (const st of createdOrder.stockTransitions || []) {
+      await checkAndNotifyStockTransition({
+        product: { _id: st.productId, name: st.productName },
+        sku: st.sku,
+        beforeStock: st.beforeStock,
+        afterStock: st.afterStock,
+      });
+    }
+
     res.status(201).json({
       success: true,
       message: "Order created and inventory reserved",
@@ -906,6 +955,14 @@ export const checkoutOrder = async (req, res) => {
       taxSummary: createdOrder.taxSummary || [],
     });
   } catch (error) {
+    if (error instanceof ShippingError) {
+      await notifyShippingEvent({
+        action: "failed",
+        pincode: addressDoc?.pincode || "",
+        reason: error.message,
+        eventIdSuffix: req.requestId || String(Date.now()),
+      });
+    }
     if (error instanceof CheckoutHttpError || error instanceof ShippingError) {
       return res.status(error.statusCode).json({
         success: false,
@@ -1060,6 +1117,8 @@ export const updateOrder = async (req, res) => {
       }
     }
 
+    const prevOrderStatus = order.status;
+    const prevShipmentStatus = order.shipmentStatus;
     const now = new Date();
     let historyChanged = false;
 
@@ -1116,6 +1175,27 @@ export const updateOrder = async (req, res) => {
       .populate("payment");
 
     const [enriched] = enrichOrderUsers([updatedOrder]);
+
+    if (order.status !== prevOrderStatus && ["confirmed", "processing", "shipped", "delivered", "cancelled"].includes(order.status)) {
+      await notifyOrderEvent({
+        action: order.status,
+        order,
+        amount: order.total_amount,
+        customerName: enriched?.customerName || "",
+      });
+    }
+    if (
+      order.shipmentStatus !== prevShipmentStatus &&
+      ["shipped", "out-for-delivery", "delivered"].includes(order.shipmentStatus) &&
+      order.status !== order.shipmentStatus
+    ) {
+      await notifyOrderEvent({
+        action: order.shipmentStatus,
+        order,
+        amount: order.total_amount,
+        customerName: enriched?.customerName || "",
+      });
+    }
 
     res.json({
       success: true,
@@ -1243,6 +1323,12 @@ export const cancelOrder = async (req, res) => {
     if (order.payment && ["created", "authorized", "failed"].includes(order.payment.status)) {
       await Payment.findByIdAndUpdate(order.payment._id, { status: "cancelled" });
     }
+
+    await notifyOrderEvent({
+      action: "cancelled",
+      order: claimedOrder,
+      amount: claimedOrder.total_amount,
+    });
 
     res.json({ success: true, message: "Order cancelled and stock released", order: claimedOrder });
   } catch (error) {
@@ -1556,6 +1642,17 @@ export const confirmOrderPayment = async (orderId, { changedBy = null } = {}) =>
     enqueueOrderInvoice(orderId);
     enqueueShiprocketOrderSync(orderId);
 
+    const confirmedDoc = populatedConfirmed || initialOrder;
+    const confCustomerName = confirmedDoc?.user
+      ? `${confirmedDoc.user.firstName || ""} ${confirmedDoc.user.lastName || ""}`.trim()
+      : "";
+    await notifyOrderEvent({
+      action: "confirmed",
+      order: confirmedDoc,
+      amount: confirmedDoc?.total_amount,
+      customerName: confCustomerName,
+    });
+
     return {
       success: true,
       invoiceQueued: true,
@@ -1638,6 +1735,22 @@ export const updateShipment = async (req, res) => {
     if (expectedDelivery) order.expectedDelivery = expectedDelivery;
 
     await order.save();
+
+    if (status && ["shipped", "out-for-delivery", "delivered"].includes(status)) {
+      await notifyOrderEvent({
+        action: status,
+        order,
+        amount: order.total_amount,
+        customerName: getDisplayName(order.user),
+      });
+    } else if (status === "packed" && order.status === "processing") {
+      await notifyOrderEvent({
+        action: "processing",
+        order,
+        amount: order.total_amount,
+        customerName: getDisplayName(order.user),
+      });
+    }
 
     const userName = getDisplayName(order.user);
     if (order.user?.email && status) {
@@ -1870,6 +1983,13 @@ export const refundOrderPayment = async (
         amount: Math.round(boundedRefundAmount * 100),
       });
       gatewayRefundId = refund?.id || null;
+      await notifyPaymentEvent({
+        action: "refund_initiated",
+        orderId: order._id,
+        paymentId: order.payment?._id || order.payment,
+        amount: boundedRefundAmount,
+        eventIdSuffix: gatewayRefundId || String(Date.now()),
+      });
     }
 
     const newRefundedTotal = Number((alreadyRefunded + boundedRefundAmount).toFixed(2));
@@ -1936,6 +2056,14 @@ export const refundOrderPayment = async (
 
     if (isFullRefund && !wasShippedOrDelivered) cancelCourierBooking(order);
 
+    await notifyPaymentEvent({
+      action: "refund_completed",
+      orderId: order._id,
+      paymentId: order.payment?._id || order.payment,
+      amount: boundedRefundAmount,
+      eventIdSuffix: gatewayRefundId || String(newRefundedTotal),
+    });
+
     if (order.user?.email) {
       const userName = getDisplayName(order.user);
       enqueueEmail({
@@ -1958,6 +2086,13 @@ export const refundOrderPayment = async (
     };
   } catch (error) {
     const gatewayMessage = error?.error?.description;
+    await notifyPaymentEvent({
+      action: "refund_failed",
+      orderId,
+      amount,
+      reason: gatewayMessage || error?.message || "Refund failed",
+      eventIdSuffix: String(Date.now()),
+    });
     logger.error("Refund Order Error", {
       orderId: String(orderId || ""),
       error: gatewayMessage || error?.message,

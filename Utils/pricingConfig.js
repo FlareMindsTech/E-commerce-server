@@ -1,4 +1,8 @@
-import StoreSettings from "../Models/StoreSettings.js";
+import StoreSettings, {
+  DEFAULT_FREE_SHIPPING_PROGRESS_MESSAGE,
+  DEFAULT_FREE_SHIPPING_SUCCESS_MESSAGE,
+  FREE_SHIPPING_BASES,
+} from "../Models/StoreSettings.js";
 import TaxRule from "../Models/TaxRule.js";
 import { logger } from "./logger.js";
 
@@ -182,6 +186,9 @@ export const getActivePricingSettings = async () => {
     shippingMarkupType: envDefaults.shippingMarkupType,
     shippingMarkupValue: envDefaults.shippingMarkupValue,
     freeShippingEnabled: envDefaults.freeShippingEnabled,
+    freeShippingCalculationBasis: "AFTER_DISCOUNT",
+    freeShippingProgressMessage: DEFAULT_FREE_SHIPPING_PROGRESS_MESSAGE,
+    freeShippingSuccessMessage: DEFAULT_FREE_SHIPPING_SUCCESS_MESSAGE,
     fallbackShippingEnabled: envDefaults.fallbackShippingEnabled,
     fallbackShippingFee: envDefaults.fallbackShippingFee,
     defaultPackageWeightKg: envDefaults.defaultPackageWeightKg,
@@ -274,6 +281,13 @@ export const getActivePricingSettings = async () => {
         typeof doc.freeShippingEnabled === "boolean"
           ? doc.freeShippingEnabled
           : fallback.freeShippingEnabled,
+      freeShippingCalculationBasis: FREE_SHIPPING_BASES.includes(doc.freeShippingCalculationBasis)
+        ? doc.freeShippingCalculationBasis
+        : fallback.freeShippingCalculationBasis,
+      freeShippingProgressMessage:
+        String(doc.freeShippingProgressMessage || "").trim() || fallback.freeShippingProgressMessage,
+      freeShippingSuccessMessage:
+        String(doc.freeShippingSuccessMessage || "").trim() || fallback.freeShippingSuccessMessage,
       fallbackShippingEnabled:
         typeof doc.fallbackShippingEnabled === "boolean"
           ? doc.fallbackShippingEnabled
@@ -597,6 +611,44 @@ export const calculateOrderTax = (lines = [], settings = {}, taxRulesByMap = new
   };
 };
 
+/** Dynamic Shipping is on: rates come from the shipping provider instead of the fixed fee. */
+export const isDynamicShippingActive = (settings = {}) =>
+  settings.shippingEnabled === true &&
+  String(settings.shippingProvider || "shiprocket").toLowerCase() === "shiprocket";
+
+/** Fallback Shipping only counts as on when it has an amount: a missing amount must not ship for free. */
+export const isFallbackShippingActive = (settings = {}) =>
+  settings.fallbackShippingEnabled === true && Number(settings.fallbackShippingFee) > 0;
+
+/**
+ * The only place that decides whether an order ships free because of its value.
+ * `subtotal` is before coupons, `discountedSubtotal` after them.
+ */
+export const evaluateFreeShipping = ({ subtotal, discountedSubtotal = 0, settings = {} }) => {
+  const threshold = roundCurrency(settings.freeShippingThreshold);
+  const switchedOn =
+    typeof settings.freeShippingEnabled === "boolean" ? settings.freeShippingEnabled : threshold > 0;
+  // A threshold of 0 would make every order free, so it counts as "not configured"
+  const enabled = switchedOn && threshold > 0;
+  const calculationBasis =
+    settings.freeShippingCalculationBasis === "BEFORE_DISCOUNT" ? "BEFORE_DISCOUNT" : "AFTER_DISCOUNT";
+  const eligibleSubtotal = roundCurrency(
+    calculationBasis === "BEFORE_DISCOUNT" ? subtotal ?? discountedSubtotal : discountedSubtotal
+  );
+  const unlocked = enabled && eligibleSubtotal >= threshold;
+
+  return {
+    enabled,
+    threshold: enabled ? threshold : 0,
+    calculationBasis,
+    eligibleSubtotal,
+    remaining: enabled && !unlocked ? roundCurrency(threshold - eligibleSubtotal) : 0,
+    // Rounded down, so 100 always means unlocked
+    progress: unlocked ? 100 : enabled ? Math.floor((eligibleSubtotal / threshold) * 10000) / 100 : 0,
+    unlocked,
+  };
+};
+
 /**
  * Store-level shipping fee calculator supporting both:
  *  - Object API: calculateShipping({ discountedSubtotal, dynamicShippingAmount, settings })
@@ -613,17 +665,10 @@ export const calculateShipping = (inputOrSubtotal, settingsArg = {}) => {
   );
   const dynamicShippingAmount = isObjectCall ? inputOrSubtotal.dynamicShippingAmount : undefined;
 
-  const isDynamicActive =
-    settings.shippingEnabled === true &&
-    String(settings.shippingProvider || "shiprocket").toLowerCase() === "shiprocket";
+  const isDynamicActive = isDynamicShippingActive(settings);
+  const subtotal = isObjectCall ? inputOrSubtotal.subtotal : undefined;
 
-  const freeThreshold = Math.max(0, Number(settings.freeShippingThreshold ?? 0) || 0);
-  const freeEnabled =
-    typeof settings.freeShippingEnabled === "boolean"
-      ? settings.freeShippingEnabled
-      : freeThreshold > 0;
-
-  if (freeEnabled && freeThreshold > 0 && base >= freeThreshold) {
+  if (evaluateFreeShipping({ subtotal, discountedSubtotal: base, settings }).unlocked) {
     return 0;
   }
 
@@ -670,6 +715,7 @@ export const calculateOrderCharges = (input, settingsOverride = null) => {
 
     const taxResult = calculateOrderTax(input.lines, cfg, input.taxRulesById || new Map(), now);
     const shippingAmount = calculateShipping({
+      subtotal: input.subtotal,
       discountedSubtotal: base,
       dynamicShippingAmount: input.dynamicShippingAmount,
       settings: cfg,

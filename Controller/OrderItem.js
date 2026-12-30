@@ -2,6 +2,7 @@ import OrderItem from "../Models/OrderItem.js";
 import Product from "../Models/Product.js";
 import Offer from "../Models/Offer.js";
 import mongoose from "mongoose";
+import { snapshotDispatch } from "../Utils/dispatch.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -141,6 +142,7 @@ export const createOrderItem = async (req, res) => {
       price: authoritativePrice,
       color: resolvedColor,
       size: resolvedSize,
+      dispatch: snapshotDispatch(productDoc.dispatch),
       appliedCoupon: normalizedCoupon,
       discount: computedDiscount,
     });

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import dispatchSchema from "./dispatchSchema.js";
 
 const orderItemSchema = new mongoose.Schema(
   {
@@ -33,6 +34,9 @@ const orderItemSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+
+    // Dispatch details as they were when the order was placed
+    dispatch: { type: dispatchSchema, default: () => ({ enabled: false }) },
 
     quantity: {
       type: Number,

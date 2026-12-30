@@ -22,6 +22,7 @@ import offerRoutes from "./Routes/Offer.js";
 import orderRoutes from "./Routes/Order.js";
 import paymentRoutes from "./Routes/Payment.js";
 import notificationRoutes from "./Routes/Notification.js";
+import adminNotificationRoutes from "./Routes/AdminNotification.js";
 import carouselRoutes from "./Routes/Carousel.js";
 import colorRoutes from "./Routes/Color.js";
 import faqRoutes from "./Routes/Faq.js";
@@ -148,9 +149,13 @@ app.use(
 );
 app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 
-// Global API rate limit (exclude payment/shipping webhooks so notifications are never throttled)
+// Global API rate limit (exclude webhooks and notification streams/polling so alerts are never throttled)
 app.use("/api", (req, res, next) => {
-  if (req.path === "/payments/webhook" || req.path === "/shipping/webhook/shiprocket") {
+  if (
+    req.path === "/payments/webhook" ||
+    req.path === "/shipping/webhook/shiprocket" ||
+    req.path === "/admin/notifications/stream"
+  ) {
     return next();
   }
   return apiLimiter(req, res, next);
@@ -199,6 +204,7 @@ app.use("/api/offers", offerRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/notifications", notificationRoutes);
+app.use("/api/admin/notifications", adminNotificationRoutes);
 app.use("/api/carousel", carouselRoutes);
 app.use("/api/colors", colorRoutes);
 app.use("/api/faqs", faqRoutes);

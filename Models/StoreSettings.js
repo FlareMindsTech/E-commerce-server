@@ -1,5 +1,9 @@
 import mongoose from "mongoose";
 
+export const FREE_SHIPPING_BASES = ["BEFORE_DISCOUNT", "AFTER_DISCOUNT"];
+export const DEFAULT_FREE_SHIPPING_PROGRESS_MESSAGE = "Add {remaining} more to unlock FREE SHIPPING!";
+export const DEFAULT_FREE_SHIPPING_SUCCESS_MESSAGE = "Woohoo! You've unlocked FREE SHIPPING! 🎉";
+
 const storeSettingsSchema = new mongoose.Schema(
   {
     key: {
@@ -76,6 +80,23 @@ const storeSettingsSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    freeShippingCalculationBasis: {
+      type: String,
+      enum: FREE_SHIPPING_BASES,
+      default: "AFTER_DISCOUNT",
+    },
+    freeShippingProgressMessage: {
+      type: String,
+      trim: true,
+      maxlength: 160,
+      default: DEFAULT_FREE_SHIPPING_PROGRESS_MESSAGE,
+    },
+    freeShippingSuccessMessage: {
+      type: String,
+      trim: true,
+      maxlength: 160,
+      default: DEFAULT_FREE_SHIPPING_SUCCESS_MESSAGE,
+    },
     fallbackShippingEnabled: {
       type: Boolean,
       default: false,
@@ -114,6 +135,12 @@ const storeSettingsSchema = new mongoose.Schema(
     allowedCourierIds: {
       type: [Number],
       default: [],
+    },
+    lowStockThreshold: {
+      type: Number,
+      default: 5,
+      min: [1, "Low stock threshold must be at least 1"],
+      max: [100, "Low stock threshold cannot exceed 100"],
     },
     updatedBy: {
       type: mongoose.Schema.Types.ObjectId,

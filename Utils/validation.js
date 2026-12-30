@@ -30,6 +30,35 @@ export const resolveVariantOption = (options, requested) => {
   return list.length === 1 ? list[0] : null;
 };
 
+/**
+ * Size charts from a request body: one chart, a list, or either as JSON text (multipart forms).
+ * undefined means "leave as is"; null or "" clears them. The model checks the contents.
+ */
+export const parseSizeGuideInput = (raw) => {
+  if (raw === undefined) return { provided: false };
+  let value = raw;
+  if (typeof value === "string" && value.trim()) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return { provided: true, error: "Invalid size guide format" };
+    }
+  }
+  if (value === null || value === "" || (typeof value === "string" && !value.trim())) {
+    return { provided: true, sizeGuide: [] };
+  }
+  const charts = Array.isArray(value) ? value : [value];
+  const isValid = charts.every(
+    (chart) =>
+      asNonEmptyString(chart?.type) &&
+      Array.isArray(chart.measurements) &&
+      chart.measurements.every((row) => asNonEmptyString(row?.size))
+  );
+  return isValid
+    ? { provided: true, sizeGuide: charts }
+    : { provided: true, error: "Each size chart needs a type and measurements with a size" };
+};
+
 export const escapeRegex = (str) =>
   String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 

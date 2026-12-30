@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { roundCurrency } from "../../Utils/pricingConfig.js";
+import { evaluateFreeShipping, roundCurrency } from "../../Utils/pricingConfig.js";
 
 export const SHIPPING_ERROR_CODES = Object.freeze({
   PROVIDER_NOT_CONFIGURED: "SHIPPING_PROVIDER_NOT_CONFIGURED",
@@ -344,11 +344,11 @@ export const selectCourierFromRates = (
   }).selectedCourier;
 
 /**
- * Applies configured store markup (flat INR or percentage) and optional free shipping threshold
- * based on discountedSubtotal (post-coupon, pre-tax/shipping subtotal).
+ * Applies configured store markup (flat INR or percentage) and the optional free shipping threshold.
  */
 export const applyShippingMarkupAndFreeRule = ({
   baseRate,
+  subtotal,
   discountedSubtotal = 0,
   settings = {},
 }) => {
@@ -365,13 +365,7 @@ export const applyShippingMarkupAndFreeRule = ({
 
   const preFreeTotal = roundCurrency(safeBase + markup);
 
-  const freeThreshold = Math.max(0, Number(settings.freeShippingThreshold || 0) || 0);
-  const freeShippingEnabled =
-    typeof settings.freeShippingEnabled === "boolean"
-      ? settings.freeShippingEnabled
-      : freeThreshold > 0;
-  const sub = Math.max(0, Number(discountedSubtotal) || 0);
-  const freeApplied = freeShippingEnabled && freeThreshold > 0 && sub >= freeThreshold;
+  const freeApplied = evaluateFreeShipping({ subtotal, discountedSubtotal, settings }).unlocked;
 
   return {
     baseRate: safeBase,

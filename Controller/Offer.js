@@ -14,6 +14,7 @@ import {
   parsePagination,
   handleControllerError,
 } from "../Utils/validation.js";
+import { notifyCouponEvent } from "../Services/notifications/notificationService.js";
 
 const normalizeCouponCode = (raw) => {
   const clean = asNonEmptyString(raw);
@@ -201,6 +202,8 @@ export const createOffer = async (req, res) => {
     await offer.populate("category", "name");
     await offer.populate("product", "name");
 
+    await notifyCouponEvent({ action: "created", offer });
+
     return res.status(201).json({
       message: "Offer created successfully",
       offer: formatOfferWithAvailability(offer),
@@ -334,6 +337,8 @@ export const updateOffer = async (req, res) => {
       existingOffer.per_user_limit = perUser;
     }
 
+    const wasActive = existingOffer.isActive !== false;
+
     if (req.body?.isActive !== undefined) {
       const parsedBool = parseStrictBoolean(req.body.isActive);
       if (!parsedBool.valid) {
@@ -371,6 +376,12 @@ export const updateOffer = async (req, res) => {
     await existingOffer.save();
     await existingOffer.populate("category", "name");
     await existingOffer.populate("product", "name");
+
+    if (wasActive && existingOffer.isActive === false) {
+      await notifyCouponEvent({ action: "disabled", offer: existingOffer });
+    } else if (existingOffer.expiry_date && new Date(existingOffer.expiry_date) <= new Date()) {
+      await notifyCouponEvent({ action: "expired", offer: existingOffer });
+    }
 
     return res.json({
       message: "Offer updated successfully",
@@ -438,6 +449,7 @@ export const validateOffer = async (req, res) => {
     }
 
     if (new Date() >= new Date(offer.expiry_date)) {
+      await notifyCouponEvent({ action: "expired", offer });
       return res.status(400).json({ message: "This coupon has expired" });
     }
 

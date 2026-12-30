@@ -5,6 +5,7 @@ import {
   asNonEmptyString,
   escapeRegex,
   parsePagination,
+  parseSizeGuideInput,
   extractUploadedFiles,
   handleControllerError,
 } from "../Utils/validation.js";
@@ -17,6 +18,11 @@ export const createCategory = async (req, res) => {
 
     if (!name) {
       return res.status(400).json({ success: false, message: "Category name is required" });
+    }
+
+    const sizeGuideInput = parseSizeGuideInput(req.body?.sizeGuide);
+    if (sizeGuideInput.error) {
+      return res.status(400).json({ success: false, message: sizeGuideInput.error });
     }
 
     const existingCategory = await Category.findOne({
@@ -39,6 +45,7 @@ export const createCategory = async (req, res) => {
       status: ["active", "inactive"].includes(status) ? status : "active",
       image,
       imagePublicId,
+      ...(sizeGuideInput.provided ? { sizeGuide: sizeGuideInput.sizeGuide } : {}),
       isActive: true,
     });
     res.status(201).json({ success: true, message: "Category created", category });
@@ -140,7 +147,13 @@ export const updateCategory = async (req, res) => {
       }
     }
 
+    const sizeGuideInput = parseSizeGuideInput(req.body?.sizeGuide);
+    if (sizeGuideInput.error) {
+      return res.status(400).json({ success: false, message: sizeGuideInput.error });
+    }
+
     const updateData = {};
+    if (sizeGuideInput.provided) updateData.sizeGuide = sizeGuideInput.sizeGuide;
     if (description !== undefined) updateData.description = description;
     if (status && ["active", "inactive"].includes(status)) updateData.status = status;
     if (name) updateData.name = name;

@@ -33,6 +33,22 @@ const shippingAddressSnapshotSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// Why the customer was charged this shipping amount, saved with the order.
+// Orders placed before this existed have no snapshot.
+const shippingSnapshotSchema = new mongoose.Schema(
+  {
+    amount: { type: Number, required: true, min: 0 },
+    source: { type: String, enum: ["DYNAMIC", "FREE", "FALLBACK", "FIXED"], required: true },
+    freeShippingApplied: { type: Boolean, default: false },
+    // Free shipping rule at the time of the order; null when the rule was off
+    threshold: { type: Number, default: null },
+    calculationBasis: { type: String, default: null },
+    eligibleSubtotal: { type: Number, default: null },
+    fallbackReason: { type: String, trim: true, default: null },
+  },
+  { _id: false }
+);
+
 const orderSchema = new mongoose.Schema(
   {
     user: {
@@ -84,6 +100,7 @@ const orderSchema = new mongoose.Schema(
     deliveredAt: { type: Date },
 
     // Authoritative Shipping Snapshot (immutable once order created)
+    shipping: { type: shippingSnapshotSchema, default: undefined },
     shippingProvider: { type: String, trim: true, default: "fixed" },
     shippingQuoteId: { type: String, trim: true, default: null },
     shippingCourierId: { type: Number, default: null },

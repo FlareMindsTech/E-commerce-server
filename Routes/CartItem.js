@@ -4,9 +4,10 @@ import {
   updateQuantity,
   removeItem,
   getCart,
+  getCartSummary,
   getUserCart,
 } from "../Controller/CartItem.js";
-import { Auth } from "../Middleware/Auth.js";
+import { Auth, optionalAuth } from "../Middleware/Auth.js";
 
 const router = express.Router();
 
@@ -21,6 +22,9 @@ router.delete("/remove/:itemId", Auth, removeItem);
 
 // Get current user's cart
 router.get("/", Auth, getCart);
+
+// Price the cart shown on screen: totals and free shipping progress
+router.post("/summary", optionalAuth, getCartSummary);
 
 // Get cart by userId (admin or same user)
 router.get("/user/:userId", Auth, getUserCart);

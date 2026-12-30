@@ -4,6 +4,11 @@ import Product from "../Models/Product.js";
 import TaxRule from "../Models/TaxRule.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
 import { validatePositiveMeasure } from "../Services/shipping/shippingUtils.js";
+import {
+  DEFAULT_LOW_STOCK_THRESHOLD,
+  checkAndNotifyStockTransition,
+  notifyProductLifecycle,
+} from "../Services/notifications/notificationService.js";
 
 const parseAndValidateShippingInput = (rawShipping) => {
   if (rawShipping === undefined) return { provided: false };
@@ -35,12 +40,14 @@ const parseAndValidateShippingInput = (rawShipping) => {
   }
   return { provided: true, shipping: clean };
 };
+import { parseDispatchInput } from "../Utils/dispatch.js";
 import { recordInventoryTransaction } from "../Utils/reservationExpiry.js";
 import {
   isValidObjectId,
   asNonEmptyString,
   escapeRegex,
   parsePagination,
+  parseSizeGuideInput,
   extractUploadedFiles,
   handleControllerError,
 } from "../Utils/validation.js";
@@ -200,6 +207,7 @@ const formatProductForResponse = (product, { includeTaxRule = false } = {}) => {
       breadthCm: null,
       heightCm: null,
     },
+    dispatch: plain.dispatch || { enabled: false },
     images: Array.isArray(plain.images)
       ? plain.images.map((img) => (typeof img === "object" ? img.url : img))
       : [],
@@ -277,6 +285,16 @@ export const createProduct = async (req, res) => {
       return res.status(400).json({ success: false, message: shippingInput.error });
     }
 
+    const sizeGuideInput = parseSizeGuideInput(req.body?.sizeGuide);
+    if (sizeGuideInput.error) {
+      return res.status(400).json({ success: false, message: sizeGuideInput.error });
+    }
+
+    const dispatchInput = parseDispatchInput(req.body?.dispatch);
+    if (dispatchInput.error) {
+      return res.status(400).json({ success: false, message: dispatchInput.error });
+    }
+
     const existingProduct = await Product.findOne({ name: cleanName, isActive: { $ne: false } });
     if (existingProduct) {
       return res.status(400).json({ success: false, message: "Product name already exists" });
@@ -304,11 +322,33 @@ export const createProduct = async (req, res) => {
       status: resolvedStatus,
       variants: variantResult.variants,
       images: initialImages,
+      ...(sizeGuideInput.provided ? { sizeGuide: sizeGuideInput.sizeGuide } : {}),
+      ...(dispatchInput.provided ? { dispatch: dispatchInput.dispatch } : {}),
       isActive: true,
     });
 
     await product.populate("variants.mainColorId", COLOR_POPULATE_FIELDS);
     await product.populate("taxRuleId", TAX_RULE_POPULATE_FIELDS);
+
+    await notifyProductLifecycle({ action: "created", product });
+    for (const v of product.variants || []) {
+      const stockVal = Number(v.stock ?? 0);
+      if (stockVal === 0) {
+        await checkAndNotifyStockTransition({
+          product,
+          sku: v.sku,
+          beforeStock: 1,
+          afterStock: 0,
+        });
+      } else if (stockVal <= DEFAULT_LOW_STOCK_THRESHOLD) {
+        await checkAndNotifyStockTransition({
+          product,
+          sku: v.sku,
+          beforeStock: DEFAULT_LOW_STOCK_THRESHOLD + 1,
+          afterStock: stockVal,
+        });
+      }
+    }
 
     res.status(201).json({
       success: true,
@@ -463,7 +503,7 @@ export const getAllProducts = async (req, res) => {
 
     const [products, total] = await Promise.all([
       Product.find(query)
-        .populate("category", "name")
+        .populate("category", "name sizeGuide")
         .populate("variants.mainColorId", COLOR_POPULATE_FIELDS)
         .populate("taxRuleId", TAX_RULE_POPULATE_FIELDS)
         .sort({ [safeSortBy]: sortOrder })
@@ -504,7 +544,7 @@ export const getProductById = async (req, res) => {
       _id: req.params.id,
       isActive: { $ne: false },
     })
-      .populate("category", "name")
+      .populate("category", "name sizeGuide")
       .populate("variants.mainColorId", COLOR_POPULATE_FIELDS)
       .populate("taxRuleId", TAX_RULE_POPULATE_FIELDS)
       .lean();
@@ -614,6 +654,18 @@ export const updateProduct = async (req, res) => {
       product.shipping = shippingUpdateInput.shipping;
     }
 
+    const sizeGuideInput = parseSizeGuideInput(req.body?.sizeGuide);
+    if (sizeGuideInput.error) {
+      return res.status(400).json({ success: false, message: sizeGuideInput.error });
+    }
+    if (sizeGuideInput.provided) product.sizeGuide = sizeGuideInput.sizeGuide;
+
+    const dispatchInput = parseDispatchInput(req.body?.dispatch);
+    if (dispatchInput.error) {
+      return res.status(400).json({ success: false, message: dispatchInput.error });
+    }
+    if (dispatchInput.provided) product.dispatch = dispatchInput.dispatch;
+
     if (category) {
       if (!isValidObjectId(String(category))) {
         return res.status(400).json({ message: "Invalid category ID" });
@@ -638,6 +690,13 @@ export const updateProduct = async (req, res) => {
     if (status && ["Available", "Out of Stock", "Discontinued"].includes(status)) {
       product.status = status;
     }
+
+    const previousVariantStockById = new Map(
+      (product.variants || []).map((v) => [String(v._id), Number(v.stock ?? 0)])
+    );
+    const previousVariantStockBySku = new Map(
+      (product.variants || []).map((v) => [String(v.sku || "").toUpperCase(), Number(v.stock ?? 0)])
+    );
 
     if (req.body?.variants !== undefined) {
       const variantResult = await prepareValidatedVariants(variants, {
@@ -675,6 +734,24 @@ export const updateProduct = async (req, res) => {
     await product.save();
     await product.populate("variants.mainColorId", COLOR_POPULATE_FIELDS);
     await product.populate("taxRuleId", TAX_RULE_POPULATE_FIELDS);
+
+    await notifyProductLifecycle({ action: "updated", product });
+    if (req.body?.variants !== undefined) {
+      for (const v of product.variants || []) {
+        const before =
+          previousVariantStockById.get(String(v._id)) ??
+          previousVariantStockBySku.get(String(v.sku || "").toUpperCase());
+        if (before !== undefined) {
+          await checkAndNotifyStockTransition({
+            product,
+            sku: v.sku,
+            beforeStock: before,
+            afterStock: Number(v.stock ?? 0),
+          });
+        }
+      }
+    }
+
     res.json({
       success: true,
       message: "Product updated successfully",
@@ -764,6 +841,13 @@ export const decreaseStock = async (req, res) => {
         await updated.save();
       }
     }
+
+    await checkAndNotifyStockTransition({
+      product: updated,
+      sku,
+      beforeStock: afterStock + qty,
+      afterStock,
+    });
 
     res.json({ success: true, message: `Stock decreased by ${qty}`, data: updated });
   } catch (error) {

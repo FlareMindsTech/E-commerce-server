@@ -6,6 +6,7 @@ import { sendEmail, isEmailConfigured } from "../Utils/sendEmail.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
 import { logger } from "../Utils/logger.js";
 import { hasAdminPermission } from "../Utils/adminPermissions.js";
+import { notifyCustomerRegistered } from "../Services/notifications/notificationService.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -66,7 +67,9 @@ export const registerUser = async (req, res) => {
     user = await User.findOne({ phone });
     if (user) return res.status(400).json({ message: "Phone number already registered" });
 
-    await User.create({ firstName, lastName, phone, email, password, profileImage, isActive: true });
+    const newUser = await User.create({ firstName, lastName, phone, email, password, profileImage, isActive: true });
+
+    await notifyCustomerRegistered(newUser);
 
     res.status(201).json({ message: "Registered successfully. You can login now." });
   } catch (err) {

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import sizeChartSchema from "./sizeGuideSchema.js";
 
 const categorySchema = new mongoose.Schema(
   {
@@ -23,6 +24,8 @@ const categorySchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    // Default size charts for products that have none of their own
+    sizeGuide: [sizeChartSchema],
     status: {
       type: String,
       enum: {

@@ -1,4 +1,6 @@
 import mongoose from "mongoose";
+import dispatchSchema from "./dispatchSchema.js";
+import sizeChartSchema from "./sizeGuideSchema.js";
 
 const normalizeStringArray = (val) => {
   if (Array.isArray(val)) {
@@ -167,6 +169,9 @@ const productSchema = new mongoose.Schema(
       default: null,
     },
     variants: [variantSchema],
+    // Empty: the category's charts are used
+    sizeGuide: [sizeChartSchema],
+    dispatch: { type: dispatchSchema, default: () => ({ enabled: false }) },
   },
   { timestamps: true }
 );

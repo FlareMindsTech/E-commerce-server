@@ -8,6 +8,7 @@ import { restoreOrderItemsInventory, releaseReservedCouponsForOrder } from "../U
 import { enqueueEmail } from "../Utils/sendEmail.js";
 import { logger } from "../Utils/logger.js";
 import { notifyAdmins } from "../Utils/notifyAdmins.js";
+import { notifyPaymentEvent } from "../Services/notifications/notificationService.js";
 import { claimRefundLock, releaseRefundLock } from "../Utils/refundLock.js";
 import {
   isValidObjectId,
@@ -59,6 +60,13 @@ const refundUnusedPayment = async (paymentId, { amount = null, changedBy = null,
     return { success: true, refund, payment: updated };
   } catch (error) {
     const message = error?.error?.description || error?.message || "Refund failed";
+    await notifyPaymentEvent({
+      action: "refund_failed",
+      paymentId: payment._id,
+      amount: payment.amount,
+      reason: message,
+      eventIdSuffix: String(Date.now()),
+    });
     logger.error("Refund of unused payment failed", { paymentId: String(paymentId), error: message });
     return { success: false, statusCode: 502, message };
   } finally {
@@ -227,6 +235,13 @@ export const createPayment = async (req, res) => {
         rzpCode: rzpErr?.error?.code || undefined,
         description: String(rzpDesc).slice(0, 200),
       });
+      await notifyPaymentEvent({
+        action: "failed",
+        orderId: order._id,
+        amount: order.total_amount,
+        reason: rzpDesc,
+        eventIdSuffix: `create-${Date.now()}`,
+      });
       return res.status(rzpStatus === 400 ? 400 : 502).json({
         success: false,
         message: rzpStatus === 400 ? rzpDesc : "Payment gateway temporarily unavailable. Please try again.",
@@ -379,6 +394,14 @@ export const verifyRazorpayPayment = async (req, res) => {
         { new: true }
       ).populate("order");
 
+      await notifyPaymentEvent({
+        action: "pending",
+        orderId: existingPayment.order?._id || existingPayment.order,
+        paymentId: existingPayment._id,
+        amount: existingPayment.amount,
+        eventIdSuffix: razorpay_payment_id,
+      });
+
       return res.json({
         message: "Payment authorized and awaiting capture",
         payment: authorizedPayment || existingPayment,
@@ -409,6 +432,14 @@ export const verifyRazorpayPayment = async (req, res) => {
 
     const settled = await settleCapturedPayment(payment, { changedBy: req.user._id });
     if (settled.outcome !== "confirmed") return sendUnfulfilledPayment(res, settled);
+
+    await notifyPaymentEvent({
+      action: "success",
+      orderId: payment.order?._id || payment.order,
+      paymentId: payment._id,
+      amount: payment.amount,
+      eventIdSuffix: razorpay_payment_id,
+    });
 
     res.json({ message: "Payment verified and order confirmed", payment });
   } catch (error) {
@@ -615,6 +646,13 @@ export const razorpayWebhook = async (req, res) => {
           $addToSet: { processedWebhookEvents: eventKey },
         }
       );
+      await notifyPaymentEvent({
+        action: "pending",
+        orderId: payment.order?._id || payment.order,
+        paymentId: payment._id,
+        amount: payment.amount,
+        eventIdSuffix: eventKey,
+      });
     } else if (event === "payment.captured") {
       const expectedPaise = Math.round(Number(payment.amount) * 100);
       if (entity.amount !== undefined && Number(entity.amount) !== expectedPaise) {
@@ -646,6 +684,15 @@ export const razorpayWebhook = async (req, res) => {
           // Answer with an error so Razorpay sends the event again
           throw new Error(`Captured payment not settled: ${settled.message || settled.outcome}`);
         }
+        if (settled.outcome === "confirmed") {
+          await notifyPaymentEvent({
+            action: "success",
+            orderId: payment.order?._id || payment.order,
+            paymentId: payment._id,
+            amount: payment.amount,
+            eventIdSuffix: entity.id || eventKey,
+          });
+        }
       }
       await Payment.findByIdAndUpdate(payment._id, {
         $addToSet: { processedWebhookEvents: eventKey },
@@ -662,6 +709,15 @@ export const razorpayWebhook = async (req, res) => {
           $addToSet: { processedWebhookEvents: eventKey },
         }
       );
+
+      await notifyPaymentEvent({
+        action: "failed",
+        orderId: payment.order?._id || payment.order,
+        paymentId: payment._id,
+        amount: payment.amount,
+        reason: entity?.error_description || entity?.error_reason || "Payment failed at gateway",
+        eventIdSuffix: entity.id || eventKey,
+      });
 
       const now = new Date();
       const orderDoc = payment.order?._id ? await Order.findById(payment.order._id) : null;

@@ -33,6 +33,27 @@ const adminSchema = new mongoose.Schema(
       enum: ADMIN_PERMISSION_KEYS,
       default: () => [...ADMIN_PERMISSION_KEYS],
     },
+    organizationId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    notificationSettings: {
+      soundEnabled: {
+        type: Boolean,
+        default: false,
+      },
+      categories: {
+        newOrders: { type: Boolean, default: true },
+        paymentFailures: { type: Boolean, default: true },
+        refunds: { type: Boolean, default: true },
+        lowStock: { type: Boolean, default: true },
+        outOfStock: { type: Boolean, default: true },
+        shippingErrors: { type: Boolean, default: true },
+        customerRegistration: { type: Boolean, default: true },
+        systemAlerts: { type: Boolean, default: true },
+      },
+    },
 
     status:{
     type: String,

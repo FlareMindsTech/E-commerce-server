@@ -1,6 +1,9 @@
 import CartItem from "../Models/CartItem.js";
 import Product from "../Models/Product.js";
+import { ShippingError } from "../Services/shipping/shippingUtils.js";
 import { hasAdminPermission } from "../Utils/adminPermissions.js";
+import { buildPriceSummary, priceCart } from "../Utils/cartPricing.js";
+import { getActivePricingSettings } from "../Utils/pricingConfig.js";
 import {
   asNonEmptyString,
   handleControllerError,
@@ -18,7 +21,7 @@ const quantityInOtherLines = async (userId, variant, exceptId = null) => {
 
 const getCartData = async (userId) => {
   const items = await CartItem.find({ user: userId })
-    .populate("product", "name images variants status");
+    .populate("product", "name images variants status dispatch");
 
   const enrichedItems = items.map((item) => {
     const itemObj = item.toObject();
@@ -208,6 +211,24 @@ export const getCart = async (req, res) => {
     res.status(200).json({ success: true, cart: cartData });
   } catch (error) {
     return handleControllerError(res, error, "Get Cart Error");
+  }
+};
+
+// Totals and free shipping progress for the items shown in the cart (guests keep theirs in the browser)
+export const getCartSummary = async (req, res) => {
+  try {
+    const [cart, settings] = await Promise.all([
+      priceCart(req.body || {}, { checkStock: false }),
+      getActivePricingSettings(),
+    ]);
+    res.status(200).json({ success: true, data: await buildPriceSummary({ cart, settings }) });
+  } catch (error) {
+    if (error instanceof ShippingError) {
+      return res
+        .status(error.statusCode)
+        .json({ success: false, message: error.message, code: error.code });
+    }
+    return handleControllerError(res, error, "Cart Summary Error");
   }
 };
 
