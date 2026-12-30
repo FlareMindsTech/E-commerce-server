@@ -76,7 +76,7 @@ const buildAllowedOrigins = () => {
     configured.push(
       "https://labelaadvi.com",
       "https://www.labelaadvi.com",
-      "https://admin.labelaadvi.com",
+      "https://admindashboardaadvi.onrender.com",
       "https://api.labelaadvi.com"
     );
   } else {
