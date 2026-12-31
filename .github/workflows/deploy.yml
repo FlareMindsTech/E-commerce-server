@@ -14,7 +14,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Run the tests
+        run: |
+          npm ci
+          npm test
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
 
     steps:
@@ -40,6 +59,7 @@ jobs:
             -o StrictHostKeyChecking=yes \
             "${{ secrets.LIGHTSAIL_USER }}@${{ secrets.LIGHTSAIL_HOST }}" \
             'cd /var/www/ecommerce-server &&
+             node -e "if (parseInt(process.versions.node) < 20) { console.error(`Node 20 or newer is needed, this server has ${process.version}`); process.exit(1) }" &&
              git fetch origin main &&
              git reset --hard origin/main &&
              npm ci --omit=dev &&

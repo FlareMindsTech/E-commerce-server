@@ -30,10 +30,12 @@ import faqRoutes from "./Routes/Faq.js";
 import settingsRoutes from "./Routes/Settings.js";
 import taxRuleRoutes from "./Routes/TaxRule.js";
 import aboutRoutes from "./Routes/About.js";
+import sitemapRoutes from "./Routes/Sitemap.js";
 import shippingRoutes from "./Routes/Shipping.js";
 import { ensureDefaultTaxRuleFromLegacySettings } from "./Utils/pricingConfig.js";
 import { apiLimiter } from "./Middleware/rateLimiter.js";
 import { loadAccountFromToken } from "./Middleware/Auth.js";
+import { alertAdminsOfError, serverErrorWatcher } from "./Utils/errorAlert.js";
 import { startRealtime, stopRealtime } from "./Services/realtime.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
 import {
@@ -70,6 +72,7 @@ app.use(
 
 // Structured request logging + correlation ID
 app.use(requestLoggerMiddleware);
+app.use(serverErrorWatcher);
 
 // Strict origin allowlist CORS configuration
 const buildAllowedOrigins = () => {
@@ -175,6 +178,8 @@ app.use("/api", (req, res, next) => {
 app.get("/", (_req, res) => {
   res.json({ status: "ok", service: "ecommerce-server" });
 });
+
+app.use(sitemapRoutes);
 
 // Liveness & readiness health probes
 app.get("/health", (_req, res) => {
@@ -386,6 +391,7 @@ if ( process.env.NODE_ENV !== "test") {
     logger.error("Unhandled Promise Rejection", {
       error: reason instanceof Error ? reason.message : String(reason),
     });
+    alertAdminsOfError("A background task");
   });
   process.on("uncaughtException", (err) => {
     logger.error("Uncaught Exception", {
