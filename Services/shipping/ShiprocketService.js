@@ -918,7 +918,8 @@ const mapShiprocketStatusToLocal = (rawStatus = "") => {
 
 export const handleShiprocketWebhookEvent = async ({ headers = {}, body = {}, requestId = null }) => {
   const configuredSecret = String(process.env.SHIPROCKET_WEBHOOK_SECRET || "").trim();
-  const isProd = process.env.NODE_ENV === "production";
+  // Without a secret anyone could mark orders as delivered, so only local development may skip it
+  const isLocal = ["development", "test"].includes(process.env.NODE_ENV);
 
   if (configuredSecret) {
     const providedToken = String(
@@ -932,7 +933,7 @@ export const handleShiprocketWebhookEvent = async ({ headers = {}, body = {}, re
     if (!providedToken || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       throw new ShippingError(401, "Invalid webhook signature", SHIPPING_ERROR_CODES.AUTH_FAILED);
     }
-  } else if (isProd) {
+  } else if (!isLocal) {
     throw new ShippingError(
       503,
       "Shiprocket webhook secret is not configured",
@@ -984,6 +985,12 @@ export const handleShiprocketWebhookEvent = async ({ headers = {}, body = {}, re
 
   const order = await Order.findOne({ $or: orLookup });
   if (!order) {
+    await WebhookEvent.findOneAndUpdate({ eventId }, { status: "ignored", processedAt: new Date() });
+    return { received: true, ignored: true };
+  }
+
+  // An unpaid order was never handed to a courier, so such an update is wrong or forged
+  if (["pending_payment", "expired"].includes(order.status)) {
     await WebhookEvent.findOneAndUpdate({ eventId }, { status: "ignored", processedAt: new Date() });
     return { received: true, ignored: true };
   }
@@ -1043,7 +1050,7 @@ export const handleShiprocketWebhookEvent = async ({ headers = {}, body = {}, re
       order: { ...order.toObject(), ...updateFields },
       amount: order.total_amount,
     });
-  } else if (nextShip === "packed" && updateFields.orderStatus === "processing") {
+  } else if (nextShip === "packed" && updateFields.status === "processing") {
     await notifyOrderEvent({
       action: "processing",
       order: { ...order.toObject(), ...updateFields },

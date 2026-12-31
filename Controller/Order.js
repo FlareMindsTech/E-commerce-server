@@ -24,7 +24,7 @@ import {
 import { calculateCartCharges } from "../Utils/cartPricing.js";
 import {
   recordInventoryTransaction,
-  restoreOrderItemsInventory,
+  releaseOrderStockOnce,
   releaseExpiredOrderReservations,
   releaseReservedCouponsForOrder,
 } from "../Utils/reservationExpiry.js";
@@ -37,6 +37,7 @@ import {
   notifyShippingEvent,
 } from "../Services/notifications/notificationService.js";
 import { claimRefundLock, releaseRefundLock } from "../Utils/refundLock.js";
+import { SETTLED_PAYMENT_STATUSES, syncOrderPayments } from "../Utils/gatewayPayment.js";
 import {
   calculateDynamicShipping,
   cancelShiprocketShipment,
@@ -76,6 +77,26 @@ const enrichOrderUsers = (orders) =>
 const hasLeftWarehouse = (order) =>
   ["shipped", "delivered", "returned"].includes(order.status) ||
   ["shipped", "out-for-delivery", "delivered", "returned"].includes(order.shipmentStatus);
+
+// Why an order may not be packed, shipped or delivered, or null when it may
+const fulfilmentBlock = (order) => {
+  if (["cancelled", "expired", "refunded"].includes(order.status)) {
+    return {
+      success: false,
+      message: `This order is ${order.status} and its stock was released. Place a new order instead.`,
+      code: "ORDER_CLOSED",
+    };
+  }
+  const isPaid = ["paid", "partially_refunded"].includes(order.payment?.status);
+  if (["pending_payment", "pending"].includes(order.status) && !isPaid) {
+    return {
+      success: false,
+      message: "This order has not been paid, so it cannot be confirmed or shipped.",
+      code: "PAYMENT_NOT_COMPLETED",
+    };
+  }
+  return null;
+};
 
 // Stop the courier booking of an order that was refunded before it was sent
 const cancelCourierBooking = (order) => {
@@ -475,6 +496,22 @@ export const checkoutOrder = async (req, res) => {
         success: false,
         message: "Valid shipping addressId is required",
         code: "INVALID_ADDRESS",
+      });
+    }
+
+    // Every unpaid checkout holds stock, so one customer may only keep a few open at a time
+    const maxOpen = Number(process.env.MAX_OPEN_CHECKOUTS || 5);
+    const openCheckouts = await Order.countDocuments({
+      user: ownerId,
+      status: "pending_payment",
+      stockReserved: true,
+      reservationExpiresAt: { $gt: new Date() },
+    });
+    if (openCheckouts >= maxOpen) {
+      return res.status(429).json({
+        success: false,
+        message: "You have several unpaid orders open. Please finish one, or wait 15 minutes and try again.",
+        code: "TOO_MANY_OPEN_ORDERS",
       });
     }
 
@@ -1082,13 +1119,14 @@ export const updateOrder = async (req, res) => {
 
     // Enforce invariant: never allow payment=paid/partially_refunded with order=cancelled without refund
     if (
-      status === "cancelled" &&
+      ["cancelled", "expired", "pending_payment", "pending"].includes(status) &&
+      status !== order.status &&
       order.payment &&
       ["paid", "authorized", "partially_refunded"].includes(order.payment.status)
     ) {
       return res.status(400).json({
         success: false,
-        message: "Paid orders cannot be set to cancelled directly. Process refund or use POST /api/orders/cancel/:id.",
+        message: `Paid orders cannot be set to ${status} directly. Use the cancel or refund action, which sends the money back.`,
         code: "PAID_ORDER_REQUIRES_REFUND",
       });
     }
@@ -1103,18 +1141,12 @@ export const updateOrder = async (req, res) => {
         });
       }
       const isFulfilment = ["confirmed", "processing", "shipped", "delivered"].includes(status);
-      const isClosed = ["cancelled", "expired", "refunded"].includes(order.status);
-      const isAwaitingPayment = ["pending_payment", "pending"].includes(order.status);
-      const isPaymentComplete = ["paid", "partially_refunded"].includes(order.payment?.status);
-      if (isFulfilment && (isClosed || (isAwaitingPayment && !isPaymentComplete))) {
-        return res.status(400).json({
-          success: false,
-          message: isClosed
-            ? `This order is ${order.status} and its stock was released. Place a new order instead.`
-            : "This order has not been paid, so it cannot be confirmed or shipped.",
-          code: isClosed ? "ORDER_CLOSED" : "PAYMENT_NOT_COMPLETED",
-        });
-      }
+      const blocked = isFulfilment ? fulfilmentBlock(order) : null;
+      if (blocked) return res.status(400).json(blocked);
+    }
+    if (shipmentStatus && shipmentStatus !== "pending" && shipmentStatus !== order.shipmentStatus) {
+      const blocked = fulfilmentBlock(order);
+      if (blocked) return res.status(400).json(blocked);
     }
 
     const prevOrderStatus = order.status;
@@ -1128,14 +1160,12 @@ export const updateOrder = async (req, res) => {
       historyChanged = true;
 
       if (["cancelled", "expired"].includes(status) && order.stockReserved) {
-        await restoreOrderItemsInventory(order, {
+        await releaseOrderStockOnce(order, {
           type: "ORDER_RELEASED",
           reason: `Order marked ${status} by admin`,
           createdBy: req.user._id,
           couponStatus: status === "expired" ? "expired" : "released",
         });
-        order.stockReserved = false;
-        order.stockReleasedAt = now;
         if (status === "cancelled") order.cancelledAt = now;
       }
     }
@@ -1215,7 +1245,7 @@ export const cancelOrder = async (req, res) => {
     }
 
     const reason = asNonEmptyString(req.body?.reason) || "Order cancelled";
-    const order = await Order.findById(req.params.id).populate("payment");
+    let order = await Order.findById(req.params.id).populate("payment");
     if (!order) return res.status(404).json({ success: false, message: "Order not found" });
 
     const callerRole = (req.user.role || "").toLowerCase();
@@ -1242,6 +1272,17 @@ export const cancelOrder = async (req, res) => {
       });
     }
 
+    // The money may have left the customer without the site hearing about it, so ask Razorpay first.
+    // If Razorpay cannot answer, the order is still cancelled and the recheck worker refunds it later.
+    const wasUnpaid = Boolean(order.payment) && !SETTLED_PAYMENT_STATUSES.includes(order.payment.status);
+    if (wasUnpaid) {
+      const gateway = await syncOrderPayments(order._id);
+      if (gateway.state === "paid") {
+        await Order.updateOne({ _id: order._id }, { $set: { payment: gateway.payment._id } });
+        order = await Order.findById(order._id).populate("payment");
+      }
+    }
+
     const isPaid =
       order.payment &&
       ["paid", "partially_refunded", "authorized"].includes(order.payment.status);
@@ -1256,6 +1297,9 @@ export const cancelOrder = async (req, res) => {
           changedBy: req.user._id,
           reason,
         });
+        if (refundResult.success && wasUnpaid) {
+          await releaseReservedCouponsForOrder(order._id, { couponStatus: "released", reason });
+        }
         return res.status(refundResult.success ? 200 : refundResult.statusCode || 500).json({
           ...refundResult,
           message: refundResult.success
@@ -1273,8 +1317,6 @@ export const cancelOrder = async (req, res) => {
           status: "cancelled",
           cancelledAt: now,
           cancelReason: reason,
-          stockReserved: false,
-          ...(order.stockReserved && !order.stockReleasedAt ? { stockReleasedAt: now } : {}),
           "statusDates.cancelled": now,
         },
         $push: {
@@ -1307,7 +1349,7 @@ export const cancelOrder = async (req, res) => {
     }
 
     if (order.stockReserved && !order.stockReleasedAt) {
-      await restoreOrderItemsInventory(order, {
+      await releaseOrderStockOnce(claimedOrder, {
         type: "ORDER_RELEASED",
         reason,
         createdBy: req.user._id,
@@ -1320,8 +1362,11 @@ export const cancelOrder = async (req, res) => {
       });
     }
 
-    if (order.payment && ["created", "authorized", "failed"].includes(order.payment.status)) {
-      await Payment.findByIdAndUpdate(order.payment._id, { status: "cancelled" });
+    if (order.payment) {
+      await Payment.findOneAndUpdate(
+        { _id: order.payment._id, status: { $in: ["created", "authorized", "failed"] } },
+        { $set: { status: "cancelled" } }
+      );
     }
 
     await notifyOrderEvent({
@@ -1353,9 +1398,14 @@ export const deleteOrder = async (req, res) => {
       return res.status(403).json({ message: "You can only delete your own order" });
     }
 
-    const isUnpaid =
+    const looksUnpaid =
       ["pending_payment", "pending", "expired", "cancelled"].includes(order.status) &&
-      !["paid", "partially_refunded", "refunded"].includes(order.payment?.status);
+      !SETTLED_PAYMENT_STATUSES.includes(order.payment?.status);
+    const gatewayState = looksUnpaid && order.payment ? (await syncOrderPayments(order._id)).state : "unpaid";
+    if (gatewayState === "unknown") {
+      return res.status(503).json({ message: "Could not check the payment with Razorpay. Please try again." });
+    }
+    const isUnpaid = looksUnpaid && gatewayState === "unpaid";
 
     if (!isUnpaid) {
       return res.status(400).json({
@@ -1364,7 +1414,7 @@ export const deleteOrder = async (req, res) => {
     }
 
     if (order.stockReserved && !order.stockReleasedAt) {
-      await restoreOrderItemsInventory(order, {
+      await releaseOrderStockOnce(order, {
         type: "ORDER_RELEASED",
         reason: "Unpaid order deleted",
         createdBy: req.user._id,
@@ -1689,7 +1739,8 @@ export const updateShipment = async (req, res) => {
 
     const order = await Order.findById(req.params.id)
       .populate("user", "firstName lastName email")
-      .populate("address");
+      .populate("address")
+      .populate("payment");
 
     if (!order) return res.status(404).json({ message: "Order not found" });
 
@@ -1699,6 +1750,9 @@ export const updateShipment = async (req, res) => {
         .status(403)
         .json({ message: "Only admin or super-admin can update shipment" });
     }
+
+    const blocked = status && status !== "pending" ? fulfilmentBlock(order) : null;
+    if (blocked) return res.status(400).json(blocked);
 
     const now = new Date();
     if (status) {
@@ -1814,6 +1868,14 @@ export const updateReturnStatus = async (req, res) => {
     const order = await Order.findById(req.params.id);
     if (!order) return res.status(404).json({ success: false, message: "Order not found" });
 
+    if (!hasLeftWarehouse(order)) {
+      return res.status(400).json({
+        success: false,
+        message: "Only an order that was shipped can be returned. Cancel or refund this one instead.",
+        code: "NOT_SHIPPED",
+      });
+    }
+
     const now = new Date();
     order.returnStatus = nextReturnStatus;
     order.returnHistory.push({
@@ -1837,14 +1899,13 @@ export const updateReturnStatus = async (req, res) => {
 
     // Only restore physical inventory on explicit restocked transition when not already released
     if (nextReturnStatus === "restocked" && !order.stockReleasedAt) {
-      await restoreOrderItemsInventory(order, {
+      await releaseOrderStockOnce(order, {
+        requireReserved: false,
         type: "RETURN_RECEIVED",
         reason: note,
         createdBy: req.user._id,
         releaseCoupon: false,
       });
-      order.stockReserved = false;
-      order.stockReleasedAt = now;
     }
 
     await order.save();
@@ -1870,6 +1931,86 @@ export const triggerReleaseExpiredReservations = async (req, res) => {
     });
   } catch (error) {
     return handleControllerError(res, error, "Release Expired Reservations Error");
+  }
+};
+
+/** Admin "confirm": only for an order whose money really arrived. Razorpay is asked when we have no record of it. */
+export const confirmPaidOrder = async (orderId, { changedBy = null } = {}) => {
+  const order = await Order.findById(orderId).populate("payment");
+  if (!order) return { success: false, statusCode: 404, message: "Order not found" };
+  if (["pending_payment", "pending"].includes(order.status)) {
+    const gateway = await syncOrderPayments(order._id);
+    if (gateway.state !== "paid") return { ...fulfilmentBlock({ status: order.status }), statusCode: 400 };
+    await Order.updateOne({ _id: order._id }, { $set: { payment: gateway.payment._id } });
+  }
+  return confirmOrderPayment(orderId, { changedBy });
+};
+
+/** Razorpay could not deliver a refund: take it off our books and tell the admins to send it again. */
+export const undoFailedRefund = async (paymentId, refundEntity) => {
+  const refundId = refundEntity?.id;
+  if (!refundId) return { success: true };
+  const payment = await claimRefundLock(paymentId);
+  if (!payment) return { success: false, message: "A refund for this payment is still being saved" };
+  try {
+    const record = payment.refunds.find((r) => r.refundId === refundId);
+    if (record?.failedAt) return { success: true };
+
+    const amount = record ? record.amount : Number(refundEntity.amount || 0) / 100;
+    if (record) {
+      const now = new Date();
+      const refundedAmount = Number(Math.max(0, (payment.refundedAmount || 0) - amount).toFixed(2));
+      await Payment.updateOne(
+        { _id: payment._id, "refunds.refundId": refundId },
+        {
+          $set: {
+            refundedAmount,
+            status: refundedAmount > 0 ? "partially_refunded" : "paid",
+            "refunds.$.failedAt": now,
+          },
+        }
+      );
+
+      const order = await Order.findOne({ payment: payment._id });
+      if (order) {
+        const wasFull = order.status === "refunded";
+        order.refundedAmount = refundedAmount;
+        if (["refunded", "partially_refunded"].includes(order.status)) {
+          if (hasLeftWarehouse(order)) {
+            order.status = order.shipmentStatus === "delivered" ? "delivered" : "shipped";
+          } else if (wasFull) {
+            // Its stock was already given back, so it stays closed
+            order.status = "cancelled";
+          } else {
+            order.status = refundedAmount > 0 ? "partially_refunded" : "confirmed";
+          }
+        }
+        order.statusHistory.push({
+          status: order.status,
+          shipmentStatus: order.shipmentStatus,
+          note: `Refund of Rs. ${amount} failed at Razorpay and must be sent again`,
+          timestamp: now,
+        });
+        await order.save();
+      }
+    }
+
+    await notifyPaymentEvent({
+      action: "refund_failed",
+      orderId: payment.order,
+      paymentId: payment._id,
+      amount,
+      reason: "Razorpay could not complete the refund",
+      eventIdSuffix: refundId,
+    });
+    notifyAdmins({
+      subject: "ACTION NEEDED: a refund failed",
+      text: `Razorpay could not complete the refund of Rs. ${amount} for order ${payment.order}. The customer has not received it. Send it again from Billing or Razorpay. Refund: ${refundId}.`,
+      meta: { orderId: String(payment.order || "") },
+    });
+    return { success: true };
+  } finally {
+    await releaseRefundLock(payment._id).catch(() => {});
   }
 };
 
@@ -2032,14 +2173,12 @@ export const refundOrderPayment = async (
       !order.stockReleasedAt &&
       (!wasShippedOrDelivered || pricing.returnInventoryRestockOnRefund)
     ) {
-      await restoreOrderItemsInventory(order, {
+      await releaseOrderStockOnce(order, {
         type: wasShippedOrDelivered ? "RETURN_RECEIVED" : "ORDER_RELEASED",
         reason: noteText,
         createdBy: changedBy,
         releaseCoupon: false,
       });
-      order.stockReserved = false;
-      order.stockReleasedAt = now;
     }
 
     order.refundedAmount = newRefundedTotal;

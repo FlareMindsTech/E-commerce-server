@@ -14,7 +14,8 @@ const router = express.Router();
 
 router.post("/create", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("coupons"), createOffer);
 router.post("/validate", paymentLimiter, optionalAuth, validateOffer);
-router.get("/all", optionalAuth, getAllOffers);
+// Coupon codes are for admins only; customers type the code they were given
+router.get("/all", Auth, authorizeRoles("admin", "super admin"), getAllOffers);
 router.get("/Id/:id", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("coupons"), getOfferById);
 router.put("/update/:id", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("coupons"), updateOffer);
 router.delete("/delete/:id", Auth, authorizeRoles("admin", "super admin"), requireAdminPermission("coupons"), deleteOffer);

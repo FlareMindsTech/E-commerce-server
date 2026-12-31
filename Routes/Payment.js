@@ -2,13 +2,14 @@ import express from "express";
 import {
   createPayment,
   verifyRazorpayPayment,
+  checkOrderPayment,
   refundPayment,
   razorpayWebhook,
   getPaymentById,
   getAllPayments,
 } from "../Controller/Payment.js";
 import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
-import { paymentLimiter } from "../Middleware/rateLimiter.js";
+import { paymentLimiter, paymentCheckLimiter } from "../Middleware/rateLimiter.js";
 
 const router = express.Router();
 
@@ -17,6 +18,9 @@ router.post("/create", Auth, paymentLimiter, createPayment);
 
 // Verify payment (after successful Razorpay payment)
 router.post("/verify", Auth, paymentLimiter, verifyRazorpayPayment);
+
+// Ask Razorpay whether the money for an order arrived (after a closed payment window)
+router.post("/check/:orderId", Auth, paymentCheckLimiter, checkOrderPayment);
 
 // Refund a payment (admin/super admin only)
 router.post(

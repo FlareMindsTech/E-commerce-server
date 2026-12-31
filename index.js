@@ -37,6 +37,7 @@ import {
   startReservationExpiryWorker,
   stopReservationExpiryWorker,
 } from "./Utils/reservationExpiry.js";
+import { startPaymentRecheckWorker, stopPaymentRecheckWorker } from "./Services/payments/paymentRecheck.js";
 import {
   verifyEmailTransporter,
   resetEmailTransporter,
@@ -326,6 +327,7 @@ if ( process.env.NODE_ENV !== "test") {
         logger.error("Failed to migrate legacy tax settings", { error: taxMigErr?.message });
       }
       startReservationExpiryWorker();
+      startPaymentRecheckWorker();
       verifyEmailTransporter().catch(() => {});
     })
     .catch((err) => {
@@ -356,6 +358,7 @@ if ( process.env.NODE_ENV !== "test") {
     if (typeof forceTimer.unref === "function") forceTimer.unref();
 
     stopReservationExpiryWorker();
+    stopPaymentRecheckWorker();
     resetEmailTransporter();
 
     await new Promise((resolve) => {

@@ -8,6 +8,8 @@ import InventoryTransaction from "../Models/InventoryTransaction.js";
 import { enqueueOrderInvoice } from "./invoiceQueue.js";
 import { enqueueShiprocketOrderSync } from "../Services/shipping/ShiprocketService.js";
 import { logger } from "./logger.js";
+import { SETTLED_PAYMENT_STATUSES, syncPaymentFromGateway } from "./gatewayPayment.js";
+import { notifyOrderEvent } from "../Services/notifications/notificationService.js";
 
 /**
  * Append an immutable inventory audit record. Best-effort in standalone/unit-test environments.
@@ -186,6 +188,24 @@ export const restoreOrderItemsInventory = async (
   return { restoredItems, releasedCoupons };
 };
 
+/**
+ * Give an order's stock back exactly once. The claim and the check are one database step, so two
+ * requests at the same moment cannot both restore it. Returns false when it was already released.
+ */
+export const releaseOrderStockOnce = async (order, { requireReserved = true, ...options } = {}) => {
+  const now = new Date();
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, stockReleasedAt: null, ...(requireReserved ? { stockReserved: true } : {}) },
+    { $set: { stockReserved: false, stockReleasedAt: now } },
+    { new: true }
+  );
+  if (!claimed) return false;
+  order.stockReserved = false;
+  order.stockReleasedAt = now;
+  await restoreOrderItemsInventory(claimed, options);
+  return true;
+};
+
 const consumeReservedCouponsForOrder = async (orderId, now = new Date()) => {
   if (!orderId) return 0;
   const reservedUsages = await CouponUsage.find({
@@ -232,6 +252,7 @@ const reconcileOrderWithPaidPayment = async (
       {
         $set: {
           status: "refunded",
+          payment: paidPayment._id,
           stockReserved: false,
           stockReleasedAt: now,
           reservationExpiresAt: null,
@@ -268,6 +289,7 @@ const reconcileOrderWithPaidPayment = async (
     paymentStatus === "partially_refunded" ? "partially_refunded" : "confirmed";
   const updateSet = {
     status: targetStatus,
+    payment: paidPayment._id,
     paidAt: candidate.paidAt || paidPayment.capturedAt || now,
     reservationExpiresAt: null,
     [`statusDates.${targetStatus}`]: now,
@@ -303,9 +325,13 @@ const reconcileOrderWithPaidPayment = async (
   if (targetStatus === "confirmed") {
     enqueueOrderInvoice(reconciled._id);
     enqueueShiprocketOrderSync(reconciled._id);
+    await notifyOrderEvent({ action: "confirmed", order: reconciled, amount: reconciled.total_amount });
   }
   return "reconciled_paid";
 };
+
+// How long an order stays reserved past its time while its payment cannot be decided yet
+const UNDECIDED_PAYMENT_GRACE_MS = 30 * 60 * 1000;
 
 let activeExpiryPromise = null;
 
@@ -334,11 +360,8 @@ export const releaseExpiredOrderReservations = async ({ limit = 50 } = {}) => {
     const candidateIds = candidates.map((c) => c._id);
     const allItemIds = candidates.flatMap((c) => c.orderItems || []);
 
-    const [paidPayments, preloadedOrderItems] = await Promise.all([
-      Payment.find({
-        order: { $in: candidateIds },
-        status: { $in: ["paid", "partially_refunded", "refunded"] },
-      }),
+    const [allPayments, preloadedOrderItems] = await Promise.all([
+      Payment.find({ order: { $in: candidateIds } }),
       allItemIds.length > 0
         ? OrderItem.find({ _id: { $in: allItemIds } })
         : Promise.resolve([]),
@@ -346,7 +369,13 @@ export const releaseExpiredOrderReservations = async ({ limit = 50 } = {}) => {
 
     const paymentPriority = { paid: 3, partially_refunded: 2, refunded: 1 };
     const paidPaymentByOrderId = new Map();
-    for (const p of paidPayments || []) {
+    const openPaymentsByOrderId = new Map();
+    for (const p of allPayments || []) {
+      if (!SETTLED_PAYMENT_STATUSES.includes(p.status)) {
+        const orderKey = String(p.order);
+        openPaymentsByOrderId.set(orderKey, [...(openPaymentsByOrderId.get(orderKey) || []), p]);
+        continue;
+      }
       const key = String(p.order);
       const prev = paidPaymentByOrderId.get(key);
       if (
@@ -362,7 +391,19 @@ export const releaseExpiredOrderReservations = async ({ limit = 50 } = {}) => {
 
     for (const candidate of candidates) {
       // Reconcile if a paid/refunded payment already exists so this order is not re-scanned on every tick
-      const paidPayment = paidPaymentByOrderId.get(String(candidate._id));
+      let paidPayment = paidPaymentByOrderId.get(String(candidate._id));
+      let undecided = false;
+      if (!paidPayment) {
+        // Our record says unpaid, but only Razorpay knows whether the money was taken
+        for (const open of openPaymentsByOrderId.get(String(candidate._id)) || []) {
+          const gateway = await syncPaymentFromGateway(open);
+          if (["paid", "refunded"].includes(gateway.state)) paidPayment = gateway.payment;
+          if (["authorized", "unknown"].includes(gateway.state)) undecided = true;
+          if (gateway.state === "paid") break;
+        }
+        const overdueMs = now - new Date(candidate.reservationExpiresAt);
+        if (!paidPayment && undecided && overdueMs < UNDECIDED_PAYMENT_GRACE_MS) continue;
+      }
       if (paidPayment) {
         const outcome = await reconcileOrderWithPaidPayment(
           candidate,

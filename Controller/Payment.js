@@ -3,13 +3,18 @@ import Order from "../Models/Order.js";
 import WebhookEvent from "../Models/WebhookEvent.js";
 import razorpayInstance from "../Utils/razorpay.js";
 import crypto from "crypto";
-import { confirmOrderPayment, refundOrderPayment } from "./Order.js";
-import { restoreOrderItemsInventory, releaseReservedCouponsForOrder } from "../Utils/reservationExpiry.js";
+import { confirmOrderPayment, refundOrderPayment, undoFailedRefund } from "./Order.js";
+import {
+  releaseOrderStockOnce,
+  releaseReservedCouponsForOrder,
+  restoreOrderItemsInventory,
+} from "../Utils/reservationExpiry.js";
 import { enqueueEmail } from "../Utils/sendEmail.js";
 import { logger } from "../Utils/logger.js";
 import { notifyAdmins } from "../Utils/notifyAdmins.js";
 import { notifyPaymentEvent } from "../Services/notifications/notificationService.js";
 import { claimRefundLock, releaseRefundLock } from "../Utils/refundLock.js";
+import { syncOrderPayments } from "../Utils/gatewayPayment.js";
 import {
   isValidObjectId,
   asNonEmptyString,
@@ -135,6 +140,57 @@ const settleCapturedPayment = async (payment, { changedBy = null } = {}) => {
   return { outcome: refundResult.success ? "refunded" : "refund_failed" };
 };
 
+// The customer has paid, but the order does not show it yet
+export const UNRESOLVED_ORDER_STATUSES = ["pending_payment", "pending", "expired", "cancelled"];
+
+/** Settle a payment found by asking Razorpay, and tell the admin about it like any other payment. */
+export const settleReceivedPayment = async (payment, { changedBy = null } = {}) => {
+  const settled = await settleCapturedPayment(payment, { changedBy });
+  if (settled.outcome === "confirmed") {
+    await notifyPaymentEvent({
+      action: "success",
+      orderId: payment.order?._id || payment.order,
+      paymentId: payment._id,
+      amount: payment.amount,
+      eventIdSuffix: payment.razorpayPaymentId || String(payment._id),
+    });
+  }
+  return settled;
+};
+
+/**
+ * The payment window was closed or the page lost its connection: ask Razorpay whether the money
+ * arrived, and confirm (or refund) the order straight away if it did.
+ */
+export const checkOrderPayment = async (req, res) => {
+  try {
+    if (!isValidObjectId(req.params.orderId)) {
+      return res.status(400).json({ success: false, message: "Invalid order ID" });
+    }
+    const order = await Order.findById(req.params.orderId);
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+    if (String(order.user?._id || order.user || "") !== String(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Access denied for this order" });
+    }
+
+    let paymentState = "paid";
+    let orderStatus = order.status;
+    if (UNRESOLVED_ORDER_STATUSES.includes(order.status)) {
+      const gateway = await syncOrderPayments(order._id);
+      paymentState = gateway.state;
+      if (gateway.state === "paid") {
+        await settleReceivedPayment(gateway.payment, { changedBy: req.user._id });
+      }
+      orderStatus = (await Order.findById(order._id))?.status || order.status;
+    }
+    if (orderStatus === "refunded") paymentState = "refunded";
+
+    res.json({ success: true, orderId: order._id, paymentState, orderStatus });
+  } catch (error) {
+    return handleControllerError(res, error, "Check Payment Error");
+  }
+};
+
 const sendUnfulfilledPayment = (res, settled) => {
   if (settled.outcome === "error") {
     return res.status(settled.statusCode || 500).json({ message: settled.message });
@@ -188,17 +244,51 @@ export const createPayment = async (req, res) => {
       return res.status(400).json({ message: `Cannot initiate payment for ${order.status} order` });
     }
 
+    // An earlier attempt may have taken the money: never open a second payment on top of it
+    if (order.payment) {
+      const gateway = await syncOrderPayments(order._id);
+      if (gateway.state === "paid") {
+        const settled = await settleReceivedPayment(gateway.payment, { changedBy: req.user._id });
+        if (settled.outcome !== "confirmed") return sendUnfulfilledPayment(res, settled);
+        return res.status(409).json({
+          success: false,
+          code: "ALREADY_PAID",
+          message: "Your earlier payment was received and this order is confirmed.",
+        });
+      }
+      if (gateway.state === "authorized") {
+        return res.status(409).json({
+          success: false,
+          code: "PAYMENT_IN_PROGRESS",
+          message: "Your earlier payment is still being processed. Please wait a few minutes before paying again.",
+        });
+      }
+    }
+
     if (order.reservationExpiresAt && new Date(order.reservationExpiresAt) <= new Date()) {
-      if (order.stockReserved && !order.stockReleasedAt) {
-        await restoreOrderItemsInventory(order, {
+      const now = new Date();
+      // Claimed in one step, so the expiry worker cannot put the same stock back as well
+      const expired = await Order.findOneAndUpdate(
+        { _id: order._id, status: { $in: ["pending_payment", "pending"] }, stockReserved: true },
+        {
+          $set: { status: "expired", stockReserved: false, stockReleasedAt: now, reservationExpiresAt: null },
+          $push: {
+            statusHistory: {
+              status: "expired",
+              shipmentStatus: order.shipmentStatus,
+              note: "Order reservation expired before payment",
+              timestamp: now,
+            },
+          },
+        },
+        { new: true }
+      );
+      if (expired) {
+        await restoreOrderItemsInventory(expired, {
           type: "ORDER_RELEASED",
           reason: "Order reservation expired before payment creation",
           couponStatus: "expired",
         });
-        order.status = "expired";
-        order.stockReserved = false;
-        order.stockReleasedAt = new Date();
-        await order.save();
       }
       return res.status(400).json({
         message: "Order payment reservation has expired. Please checkout again.",
@@ -743,14 +833,12 @@ export const razorpayWebhook = async (req, res) => {
         orderDoc.stockReserved &&
         !orderDoc.stockReleasedAt
       ) {
-        await restoreOrderItemsInventory(orderDoc, {
+        await releaseOrderStockOnce(orderDoc, {
           type: "ORDER_RELEASED",
           reason: "Payment failed after reservation expiry",
           couponStatus: "released",
         });
         orderDoc.status = "cancelled";
-        orderDoc.stockReserved = false;
-        orderDoc.stockReleasedAt = now;
         orderDoc.cancelledAt = now;
         orderDoc.cancelReason = "Payment failed";
         orderDoc.statusHistory.push({
@@ -779,6 +867,13 @@ export const razorpayWebhook = async (req, res) => {
           meta: { orderId: String(payment.order._id) },
         });
       }
+    } else if (event === "refund.failed") {
+      // The money never reached the customer, so our records must not say it did
+      const undone = await undoFailedRefund(payment._id, refundEntity);
+      if (!undone.success) throw new Error(`Failed refund not recorded: ${undone.message}`);
+      await Payment.findByIdAndUpdate(payment._id, {
+        $addToSet: { processedWebhookEvents: eventKey },
+      });
     } else if (event === "payment.refunded" || event === "refund.processed") {
       // Determine delta refund amount cleanly (supports partial & full refunds)
       const webhookRefundPaise =

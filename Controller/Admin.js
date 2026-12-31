@@ -389,6 +389,7 @@ export const updateAdmin = async (req, res) => {
         });
       }
       admin.password = await bcrypt.hash(password, 10);
+      admin.passwordChangedAt = new Date();
     }
 
     if (roleRaw && ["admin", "super admin"].includes(roleRaw)) {

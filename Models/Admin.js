@@ -20,6 +20,8 @@ const adminSchema = new mongoose.Schema(
         required: true,
         select: false,
      },
+    // Logins made before this moment stop working
+    passwordChangedAt: { type: Date, default: null },
     role: { 
         type: String, 
         enum: ["super admin", "admin"], 

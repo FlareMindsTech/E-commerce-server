@@ -21,6 +21,14 @@ const generateToken = (id, role) => {
   return jwt.sign({ id, role }, process.env.JWT_SECRET, { expiresIn: "1d" });
 };
 
+// Only a photo this server uploaded for this customer may be deleted from storage. The image address
+// itself is not proof: older accounts could set it to any file of the store.
+const deleteOwnPhoto = async (user) => {
+  if (/^profile\/[\w.-]+$/.test(user.profileImagePublicId || "")) {
+    await deleteFromBunny(user.profileImagePublicId);
+  }
+};
+
 // ---------------- Register ----------------
 export const registerUser = async (req, res) => {
   try {
@@ -31,8 +39,6 @@ export const registerUser = async (req, res) => {
     const password = typeof req.body?.password === "string" ? req.body.password : null;
     const confirmPassword =
       typeof req.body?.confirmPassword === "string" ? req.body.confirmPassword : null;
-    const profileImage =
-      typeof req.body?.profileImage === "string" ? req.body.profileImage.trim() : "";
 
     if (!firstName || !lastName || !phone || !emailRaw || !password) {
       return res.status(400).json({ message: "All required fields must be provided" });
@@ -67,7 +73,7 @@ export const registerUser = async (req, res) => {
     user = await User.findOne({ phone });
     if (user) return res.status(400).json({ message: "Phone number already registered" });
 
-    const newUser = await User.create({ firstName, lastName, phone, email, password, profileImage, isActive: true });
+    const newUser = await User.create({ firstName, lastName, phone, email, password, isActive: true });
 
     await notifyCustomerRegistered(newUser);
 
@@ -431,8 +437,6 @@ export const updateUserProfile = async (req, res) => {
     const lastName = asNonEmptyString(req.body?.lastName);
     const phone = asNonEmptyString(req.body?.phone);
     const emailRaw = asNonEmptyString(req.body?.email);
-    const profileImage =
-      typeof req.body?.profileImage === "string" ? req.body.profileImage.trim() : undefined;
 
     if (emailRaw) {
       const email = emailRaw.toLowerCase();
@@ -455,7 +459,6 @@ export const updateUserProfile = async (req, res) => {
 
     if (firstName) user.firstName = firstName;
     if (lastName) user.lastName = lastName;
-    if (profileImage !== undefined && profileImage !== "") user.profileImage = profileImage;
 
     // Only admins/super admins can toggle status
     if (isAdmin && ["Active", "Inactive"].includes(req.body?.status)) {
@@ -522,11 +525,7 @@ export const uploadProfileImage = async (req, res) => {
     const user = await User.findOne({ _id: req.user.id, isActive: { $ne: false } });
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    if (user.profileImagePublicId) {
-      await deleteFromBunny(user.profileImagePublicId);
-    } else if (user.profileImage) {
-      await deleteFromBunny(user.profileImage);
-    }
+    await deleteOwnPhoto(user);
 
     user.profileImage = file.path;
     user.profileImagePublicId = file.filename;
@@ -567,11 +566,7 @@ export const deleteProfileImage = async (req, res) => {
       return res.status(400).json({ message: "No profile image to delete" });
     }
 
-    if (user.profileImagePublicId) {
-      await deleteFromBunny(user.profileImagePublicId);
-    } else if (user.profileImage) {
-      await deleteFromBunny(user.profileImage);
-    }
+    await deleteOwnPhoto(user);
 
     user.profileImage = "";
     user.profileImagePublicId = "";

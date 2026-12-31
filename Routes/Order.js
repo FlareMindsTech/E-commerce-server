@@ -7,7 +7,7 @@ import {
   cancelOrder,
   deleteOrder,
   getAllOrders,
-  confirmOrderPayment,
+  confirmPaidOrder,
   refundOrderPayment,
   updateShipment,
   updateReturnStatus,
@@ -68,7 +68,7 @@ router.post(
     if (!isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, message: "Invalid order ID" });
     }
-    const result = await confirmOrderPayment(req.params.id, {
+    const result = await confirmPaidOrder(req.params.id, {
       changedBy: req.user._id,
     });
     if (result.success) return res.json(result);

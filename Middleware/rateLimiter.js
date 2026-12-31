@@ -1,3 +1,5 @@
+import jwt from "jsonwebtoken";
+
 /**
  * In-memory fixed-window rate limiter middleware with automatic cleanup.
  * Designed for zero-dependency reliability in Express 5.
@@ -58,19 +60,43 @@ export function createRateLimiter({
 }
 
 export const authLimiter = createRateLimiter({
+  // Per address and account, so one customer's wrong passwords do not lock out a whole network
+  keyGenerator: (req) => `${req.ip}|${String(req.body?.email || "").trim().toLowerCase()}`,
   windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),
   max: Number(process.env.RATE_LIMIT_AUTH_MAX || 20),
   message: "Too many authentication attempts. Please try again later.",
 });
 
+// Many phones share one mobile network address, so signed-in customers are counted one by one
+const accountOrIp = (req) => {
+  if (req.user?.id) return `user:${req.user.id}`;
+  const token = req.headers.token || String(req.headers.authorization || "").replace(/^Bearer /, "");
+  if (token) {
+    try {
+      return `user:${jwt.verify(token, process.env.JWT_SECRET).id}`;
+    } catch {
+      // Not a real login: counted by address like any visitor
+    }
+  }
+  return req.ip;
+};
+
+export const paymentCheckLimiter = createRateLimiter({
+  max: Number(process.env.RATE_LIMIT_PAYMENT_CHECK_MAX || 90),
+  message: "Too many payment checks. Please wait a few minutes.",
+  keyGenerator: accountOrIp,
+});
+
 export const paymentLimiter = createRateLimiter({
+  keyGenerator: accountOrIp,
   windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),
   max: Number(process.env.RATE_LIMIT_PAYMENT_MAX || 40),
   message: "Too many payment or coupon requests. Please try again later.",
 });
 
 export const apiLimiter = createRateLimiter({
+  keyGenerator: accountOrIp,
   windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),
-  max: Number(process.env.RATE_LIMIT_API_MAX || 300),
+  max: Number(process.env.RATE_LIMIT_API_MAX || 1000),
   message: "Too many requests from this IP. Please slow down.",
 });

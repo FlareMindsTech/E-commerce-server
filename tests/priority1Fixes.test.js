@@ -376,7 +376,10 @@ test("2b. enqueueOrderInvoice bounds concurrent jobs and deduplicates queued ord
     ids.forEach((id) => enqueueOrderInvoice(id));
     enqueueOrderInvoice(ids[0]);
 
-    await new Promise((r) => setTimeout(r, 250));
+    for (let waited = 0; processed < 5 && waited < 3000; waited += 25) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await new Promise((r) => setTimeout(r, 25));
     assert.equal(processed, 5);
     assert.ok(maxObservedActive <= stats.concurrency);
     assert.equal(getInvoiceQueueStats().active, 0);

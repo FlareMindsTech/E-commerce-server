@@ -8,6 +8,8 @@ const refundRecordSchema = new mongoose.Schema(
     reason: { type: String, trim: true },
     createdBy: { type: mongoose.Schema.Types.ObjectId },
     createdAt: { type: Date, default: Date.now },
+    // Set when Razorpay reports that this refund did not go through
+    failedAt: { type: Date, default: null },
   },
   { _id: false }
 );
@@ -57,6 +59,8 @@ const paymentSchema = new mongoose.Schema(
       min: 0,
     },
     refundId: String,
+    // Last time Razorpay was asked about this payment by the recheck worker
+    gatewayCheckedAt: { type: Date, default: null },
     // Set while a refund is running so two refunds can never overlap
     refundLockedAt: { type: Date, default: null },
     refunds: {
@@ -94,5 +98,6 @@ paymentSchema.index({ order: 1 });
 paymentSchema.index({ razorpayOrderId: 1 });
 paymentSchema.index({ razorpayPaymentId: 1 });
 paymentSchema.index({ status: 1, createdAt: -1 });
+paymentSchema.index({ gatewayCheckedAt: 1, createdAt: -1 });
 
 export default mongoose.model("Payment", paymentSchema);
