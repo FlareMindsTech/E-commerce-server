@@ -4,6 +4,7 @@ import Notification from "../../Models/Notification.js";
 import StoreSettings from "../../Models/StoreSettings.js";
 import { hasAdminPermission } from "../../Utils/adminPermissions.js";
 import { logger } from "../../Utils/logger.js";
+import { emitToAdmin } from "../realtime.js";
 
 export const DEFAULT_LOW_STOCK_THRESHOLD = 5;
 
@@ -97,6 +98,7 @@ export const subscribeAdminStream = (recipientId, organizationId, res) => {
 
 export const emitToAdminStream = (recipientId, eventName, payload) => {
   const key = String(recipientId || "");
+  if (key) emitToAdmin(key, eventName, payload);
   const subscribers = adminStreams.get(key);
   if (!subscribers || subscribers.size === 0) return;
 

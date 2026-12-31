@@ -31,18 +31,14 @@ export const createReport = async (req, res) => {
       return res.status(400).json({ message: "Name, email, and message are required" });
     }
 
+    // Visitors may write to the store without an account
     const userId = req.user?.id;
-    if (!userId) {
-      return res.status(401).json({ message: "Unauthorized: User not logged in" });
-    }
-
-    const checkUser = await User.findById(userId);
-    if (!checkUser) {
+    if (userId && !(await User.findById(userId))) {
       return res.status(404).json({ message: "User not found" });
     }
 
     const report = await Report.create({
-      user: userId,
+      ...(userId ? { user: userId } : {}),
       name,
       email: emailRaw.toLowerCase(),
       phone: phone || undefined,

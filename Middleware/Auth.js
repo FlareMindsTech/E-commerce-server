@@ -49,6 +49,19 @@ const loadActiveAccount = async (decoded) => {
   return { inactive: false, account };
 };
 
+/** Same checks as Auth, for a live connection. Resolves to null when the login is not valid. */
+export const loadAccountFromToken = async (token) => {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
+  } catch {
+    return null;
+  }
+  const result = await loadActiveAccount(decoded);
+  if (!result || result.inactive) return null;
+  return { account: result.account, expiresAt: decoded.exp * 1000 };
+};
+
 // ✅ Auth middleware (check if token is valid and account is active)
 export const Auth = async (req, res, next) => {
   const token = extractToken(req);

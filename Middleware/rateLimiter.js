@@ -87,6 +87,13 @@ export const paymentCheckLimiter = createRateLimiter({
   keyGenerator: accountOrIp,
 });
 
+// The contact form sends an email to the store and is open to visitors
+export const contactLimiter = createRateLimiter({
+  max: Number(process.env.RATE_LIMIT_CONTACT_MAX || 5),
+  message: "You have sent several messages. Please wait 15 minutes, or call or WhatsApp us.",
+  keyGenerator: accountOrIp,
+});
+
 export const paymentLimiter = createRateLimiter({
   keyGenerator: accountOrIp,
   windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),

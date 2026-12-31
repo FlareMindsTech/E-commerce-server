@@ -5,12 +5,13 @@ import {
   getReportById,
   deleteReport,
 } from "../Controller/Report.js";
-import { Auth, authorizeRoles, requireAdminPermission } from "../Middleware/Auth.js";
+import { Auth, authorizeRoles, optionalAuth, requireAdminPermission } from "../Middleware/Auth.js";
+import { contactLimiter } from "../Middleware/rateLimiter.js";
 
 const router = express.Router();
 
-// POST → Create a new report (Authenticated users only)
-router.post("/create", Auth, createReport);
+// POST → Create a new report (anyone; linked to the account when signed in)
+router.post("/create", contactLimiter, optionalAuth, createReport);
 
 // GET → Get all reports (Admin only)
 router.get("/all", Auth, authorizeRoles("super admin", "admin"), requireAdminPermission("inquiries"), getReports);

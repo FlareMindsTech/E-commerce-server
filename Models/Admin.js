@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { dropLiveConnections } from "../Services/realtime.js";
 import { ADMIN_PERMISSION_KEYS } from "../Utils/adminPermissions.js";
 
 const adminSchema = new mongoose.Schema(
@@ -85,5 +86,7 @@ adminSchema.index(
   { role: 1 },
   { unique: true, partialFilterExpression: { role: "super admin", isActive: { $ne: false } } }
 );
+
+adminSchema.post("save", (admin) => dropLiveConnections(admin._id));
 
 export default mongoose.model("Admin", adminSchema);

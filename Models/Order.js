@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { announceOrder } from "../Services/realtime.js";
 
 const statusHistoryEntrySchema = new mongoose.Schema(
   {
@@ -209,5 +210,9 @@ orderSchema.index({ status: 1, stockReserved: 1, reservationExpiresAt: 1 });
 orderSchema.index({ createdAt: -1 });
 orderSchema.index({ payment: 1 });
 orderSchema.index({ orderItems: 1 });
+
+// Every saved change reaches the open pages of the customer and the admins
+orderSchema.post("save", announceOrder);
+orderSchema.post("findOneAndUpdate", announceOrder);
 
 export default mongoose.model("Order", orderSchema);

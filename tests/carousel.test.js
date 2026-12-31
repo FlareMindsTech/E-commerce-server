@@ -287,6 +287,7 @@ async function requestApp(path, { method = "GET", headers = {}, body = null } = 
 
   process.nextTick(() => {
     if (rawBody.length > 0) req.push(rawBody);
+    req.complete = true; // a real HTTP request sets this; without it the end looks like a dropped upload
     req.push(null);
   });
 

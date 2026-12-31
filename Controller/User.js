@@ -5,6 +5,7 @@ import Order from "../Models/Order.js";
 import { sendEmail, isEmailConfigured } from "../Utils/sendEmail.js";
 import { deleteFromBunny } from "../Utils/bunny.js";
 import { logger } from "../Utils/logger.js";
+import { dropLiveConnections } from "../Services/realtime.js";
 import { hasAdminPermission } from "../Utils/adminPermissions.js";
 import { notifyCustomerRegistered } from "../Services/notifications/notificationService.js";
 import {
@@ -283,6 +284,7 @@ export const resetPassword = async (req, res) => {
     user.resetPasswordToken = undefined;
     user.resetPasswordExpire = undefined;
     await user.save();
+    dropLiveConnections(user._id);
 
     return res.json({ success: true, message: "Password reset successful" });
   } catch (err) {

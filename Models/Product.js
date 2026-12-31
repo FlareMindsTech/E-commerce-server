@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { announceProduct } from "../Services/realtime.js";
 import dispatchSchema from "./dispatchSchema.js";
 import sizeChartSchema from "./sizeGuideSchema.js";
 
@@ -182,5 +183,9 @@ productSchema.index({ "variants.sku": 1 });
 productSchema.index({ "variants.mainColorId": 1 });
 productSchema.index({ name: 1 });
 productSchema.index({ taxRuleId: 1 });
+
+// Stock, price and visibility changes reach every open page
+productSchema.post("save", (product) => announceProduct(product?._id));
+productSchema.post("findOneAndUpdate", (product) => announceProduct(product?._id));
 
 export default mongoose.model("Product", productSchema);

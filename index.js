@@ -3,6 +3,7 @@ import fs from "fs";
 import express from "express";
 import mongoose from "mongoose";
 import cors from "cors";
+import compression from "compression";
 import helmet from "helmet";
 import { fileURLToPath } from "url";
 import path from "path";
@@ -32,6 +33,8 @@ import aboutRoutes from "./Routes/About.js";
 import shippingRoutes from "./Routes/Shipping.js";
 import { ensureDefaultTaxRuleFromLegacySettings } from "./Utils/pricingConfig.js";
 import { apiLimiter } from "./Middleware/rateLimiter.js";
+import { loadAccountFromToken } from "./Middleware/Auth.js";
+import { startRealtime, stopRealtime } from "./Services/realtime.js";
 import { logger, requestLoggerMiddleware } from "./Utils/logger.js";
 import {
   startReservationExpiryWorker,
@@ -55,6 +58,13 @@ app.set("trust proxy", 1);
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
+  })
+);
+
+// Smaller answers load faster; the live notification stream must not be held back by it
+app.use(
+  compression({
+    filter: (req, res) => !req.path.endsWith("/stream") && compression.filter(req, res),
   })
 );
 
@@ -337,6 +347,7 @@ if ( process.env.NODE_ENV !== "test") {
 
   const PORT = process.env.PORT || 7000;
   const server = app.listen(PORT, () => logger.info(`Server running on port ${PORT}`));
+  startRealtime(server, { isOriginAllowed, loadAccount: loadAccountFromToken });
 
   mongoose.connection.on("error", (err) => {
     logger.error("MongoDB connection error", { error: err?.message });
@@ -359,6 +370,7 @@ if ( process.env.NODE_ENV !== "test") {
 
     stopReservationExpiryWorker();
     stopPaymentRecheckWorker();
+    stopRealtime();
     resetEmailTransporter();
 
     await new Promise((resolve) => {

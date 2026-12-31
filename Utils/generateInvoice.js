@@ -95,7 +95,7 @@ export const generateInvoicePDF = async (order) => {
     doc.fontSize(10)
       .fillColor("#444")
       .text("No.1, near Thangalakshmi Jewellery, Palladam, Tamil Nadu 641664", { align: "center" })
-      .text("Phone: +91 8807427126", { align: "center" });
+      .text("Phone: +91 8807827126", { align: "center" });
 
     doc.moveDown(1.5);
 
